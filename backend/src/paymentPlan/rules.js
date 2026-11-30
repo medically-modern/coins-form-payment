@@ -93,11 +93,21 @@ function daysUntil(unixSeconds, now = new Date()) {
 }
 
 /**
- * The `schedule` for POST /v1/payment_plans: fixed amounts, the first due now,
- * the rest monthly. Exactly the shape of Stripe's "Initial deposit" example,
- * with absolute dates from its "Update the payment plan" example.
+ * When the first payment falls due: 15 minutes after the plan is made, so it
+ * is "today" and still in the future when Stripe receives it.
  */
-function scheduleParams(amounts, laterDates) {
+function firstDueDate(now = new Date()) {
+  return Math.floor(now.getTime() / 1000) + 15 * 60;
+}
+
+/**
+ * The `schedule` for POST /v1/payment_plans: fixed amounts, every due date
+ * ABSOLUTE. ⚠️ Stripe refuses a schedule that mixes absolute and relative due
+ * dates ("The payment plan schedule cannot mix absolute and relative due
+ * dates" — the second live test, 2026-11-30), so the first payment is not sent
+ * as "0 days from now" the way its deposit example does.
+ */
+function scheduleParams(amounts, laterDates, firstDue) {
   return {
     type: "amounts_due",
     amounts_due: {
@@ -105,9 +115,7 @@ function scheduleParams(amounts, laterDates) {
         type: "fixed_amount",
         fixed_amount: { amount, currency: "usd" },
         description: `Payment ${i + 1} of ${amounts.length}`,
-        due_date: i === 0
-          ? { type: "relative", relative: { interval: "day", count: 0 } }
-          : { type: "absolute", absolute: laterDates[i - 1] },
+        due_date: { type: "absolute", absolute: i === 0 ? firstDue : laterDates[i - 1] },
       })),
     },
   };
@@ -227,6 +235,7 @@ module.exports = {
   balanceCents,
   planRefusal,
   splitCents,
+  firstDueDate,
   laterDueDates,
   daysUntil,
   scheduleParams,

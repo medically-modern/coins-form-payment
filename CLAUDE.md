@@ -408,6 +408,10 @@ A refusal is written to Plan Status ("Payment plan not created: …"); to retry,
 Invoice away from and back to "Payment plan" (a status write onto its own value fires nothing). A
 failure after the plan was recorded says which Stripe invoice to finish or void.
 
+⚠️ **Every due date is absolute.** Stripe refuses a schedule that mixes absolute and relative due
+dates (second live test, 2026-11-30), so the first payment is due 15 minutes after the plan is made
+rather than "0 days from now". A plan Stripe refuses deletes its own draft invoice.
+
 ⚠️ **No patient email, no plan** (Josh, 2026-11-30). Stripe refuses a `send_invoice` invoice whose
 customer has no email (first live test: "The customer needs a valid email when
 `collection_method=send_invoice`"), and its installment reminders go to that address. The email is

@@ -37,12 +37,14 @@ function fakeMonday({ patient, payments = "3", email = "jane@example.com" } = {}
     async writeStatusLabel(id, col, v) { writes.push(["status", col, v]); },
   };
 }
-function fakeStripe() {
+function fakeStripe({ failOn } = {}) {
   const calls = [];
   return {
     calls,
+    async del(path) { calls.push(["DELETE " + path]); return { deleted: true }; },
     async post(path, params) {
       calls.push([path, params]);
+      if (failOn === path) throw new Error(`Stripe POST ${path}: refused`);
       if (path === "/customers") return { id: "cus_1" };
       if (path === "/invoices") return { id: "in_1" };
       if (path === "/invoiceitems") return { id: "ii_1" };
@@ -86,13 +88,16 @@ test("later payments fall monthly on the same Eastern day, clamped to the month'
   assert.equal(day(late[0]), "2026-12-30");
 });
 
-test("the schedule is Stripe's fixed-amount shape, first payment due now", () => {
-  const s = rules.scheduleParams([5000, 5000], [1790000000]);
+test("the schedule is Stripe's fixed-amount shape with EVERY due date absolute (Stripe refuses a mix)", () => {
+  const first = rules.firstDueDate(NOW);
+  assert.equal(first, Math.floor(NOW.getTime() / 1000) + 900, "the first payment is due 15 minutes after the plan is made");
+  const s = rules.scheduleParams([5000, 5000], [1790000000], first);
   assert.equal(s.type, "amounts_due");
   const [a, b] = s.amounts_due.amounts;
   assert.deepEqual(a.fixed_amount, { amount: 5000, currency: "usd" });
-  assert.deepEqual(a.due_date, { type: "relative", relative: { interval: "day", count: 0 } });
+  assert.deepEqual(a.due_date, { type: "absolute", absolute: first });
   assert.deepEqual(b.due_date, { type: "absolute", absolute: 1790000000 });
+  assert.ok(s.amounts_due.amounts.every((x) => x.due_date.type === "absolute"));
 });
 
 test("params encode the way Stripe's form API reads them", () => {
@@ -181,6 +186,14 @@ test("creating a plan: one customer, invoice, item and plan, finalized, recorded
   assert.equal(texts.length, 1);
   assert.match(texts[0].message, /3 payments of \$50\.00/);
   assert.match(texts[0].message, /https:\/\/invoice\.stripe\.com\/i\/test/);
+});
+
+test("a plan Stripe refuses deletes its own draft invoice", async () => {
+  const stripeApi = fakeStripe({ failOn: "/payment_plans" });
+  const redis = fakeRedis();
+  await assert.rejects(plan.createPlan("123", { redis, monday: fakeMonday({ patient: PATIENT }), stripeApi, enqueueSMS: async () => {}, env: ENV, now: NOW }));
+  assert.deepEqual(stripeApi.calls[stripeApi.calls.length - 1], ["DELETE /invoices/in_1"]);
+  assert.equal(redis.m.get(config.REDIS_KEYS.plan("123")), undefined, "no plan recorded, so a retry is allowed");
 });
 
 test("a refused plan makes nothing in Stripe and says why on the row", async () => {

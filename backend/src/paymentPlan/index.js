@@ -19,7 +19,7 @@ const {
   PLAN_EVENTS, STRIPE_PREVIEW_VERSION,
 } = require("./config");
 const {
-  paymentsFromText, balanceCents, planRefusal, splitCents, laterDueDates, daysUntil,
+  paymentsFromText, balanceCents, planRefusal, splitCents, firstDueDate, laterDueDates, daysUntil,
   scheduleParams, summarizePlan, statusLine, planMessage, planDueMessage, money, cleanEmail,
 } = require("./rules");
 const { eventStatusLabel, etDateString } = require("../cashPay/rules");
@@ -103,17 +103,27 @@ async function createPlan(itemId, deps) {
     payment_settings: { payment_method_types: ["card"] },
     metadata,
   });
-  await stripeApi.post("/invoiceitems", {
-    customer: customer.id,
-    invoice: invoice.id,
-    amount: totalCents,
-    currency: "usd",
-    description: patient.dos ? `Patient balance after insurance, DOS ${patient.dos}` : "Patient balance after insurance",
-  });
-  const plan = await stripeApi.post("/payment_plans", {
-    collects_on: [{ type: "invoice_details", invoice_details: { invoice: invoice.id } }],
-    schedule: scheduleParams(amounts, later),
-  });
+  const firstDue = firstDueDate(now);
+  let plan;
+  try {
+    await stripeApi.post("/invoiceitems", {
+      customer: customer.id,
+      invoice: invoice.id,
+      amount: totalCents,
+      currency: "usd",
+      description: patient.dos ? `Patient balance after insurance, DOS ${patient.dos}` : "Patient balance after insurance",
+    });
+    plan = await stripeApi.post("/payment_plans", {
+      collects_on: [{ type: "invoice_details", invoice_details: { invoice: invoice.id } }],
+      schedule: scheduleParams(amounts, later, firstDue),
+    });
+  } catch (err) {
+    /* Nothing has been sent to the patient yet: delete the draft so a failed
+       attempt leaves no invoice behind in Stripe. */
+    try { await stripeApi.del(`/invoices/${invoice.id}`); }
+    catch (e) { console.warn(`[plan] Draft invoice ${invoice.id} not deleted: ${e.message}`); }
+    throw err;
+  }
   /* Recorded BEFORE anything else can fail, so a second delivery of the same
      monday event finds it and never makes a second plan. */
   const record = {
@@ -132,7 +142,7 @@ async function createPlan(itemId, deps) {
   await redis.set(REDIS_KEYS.plan(itemId), JSON.stringify(record));
 
   const summary = summarizePlan(plan.installments ? plan : {
-    installments: amounts.map((a, i) => ({ amount_due: a, amount_paid: 0, amount_forgiven: 0, status: "open", due_date: i === 0 ? Math.floor(now.getTime() / 1000) : later[i - 1] })),
+    installments: amounts.map((a, i) => ({ amount_due: a, amount_paid: 0, amount_forgiven: 0, status: "open", due_date: i === 0 ? firstDue : later[i - 1] })),
   });
   await writeStatus(statusLine(summary, record.url));
 

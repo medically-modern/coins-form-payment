@@ -19,7 +19,7 @@ function createStripeApi({ key = process.env.STRIPE_SECRET_KEY, fetchImpl = fetc
       headers: {
         Authorization: `Basic ${Buffer.from(`${key}:`).toString("base64")}`,
         "Stripe-Version": STRIPE_PREVIEW_VERSION,
-        ...(method === "GET" ? {} : { "Content-Type": "application/x-www-form-urlencoded" }),
+        ...(body && method !== "GET" ? { "Content-Type": "application/x-www-form-urlencoded" } : {}),
       },
       body: method === "GET" ? undefined : body,
     });
@@ -36,6 +36,7 @@ function createStripeApi({ key = process.env.STRIPE_SECRET_KEY, fetchImpl = fetc
   return {
     post: (path, params) => call("POST", path, params),
     get: (path, params) => call("GET", path, params),
+    del: (path) => call("DELETE", path),
   };
 }
 
