@@ -1,0 +1,301 @@
+// ─── Payment plans for a secondary-claims balance: the two webhooks ───
+//
+// A rep sets the claim row's Send Invoice column to "Payment plan" (Josh,
+// 2026-11-30). A monday webhook calls POST /webhook/monday/payment-plan; this
+// creates a Stripe invoice for the row's balance with a payment plan of the
+// number of payments in Plan Payments (equal amounts, the first due today, the
+// rest monthly), texts the patient the invoice's Stripe page, and writes the
+// plan to Plan Status. Stripe then calls POST /webhook/stripe/payment-plan for
+// every installment paid or falling due; each paid one updates Patient Paid
+// Amount / Date the way the pay-in-full link does, and the last one also
+// writes the Stripe charge id and Secondary Status → Review, exactly as a
+// pay-in-full payment does.
+//
+// ⚠️ OFF unless PAYMENT_PLANS=1. ⚠️ Nothing in the pay-in-full or cash pay
+// flows changes: own routes, own secrets, own Stripe client (./stripeApi.js).
+
+const {
+  SEND_INVOICE_COLUMN, PLAN_TRIGGER_LABEL, planColumns, PLAN_SERVICE, REDIS_KEYS,
+} = require("./config");
+const {
+  paymentsFromText, balanceCents, planRefusal, splitCents, laterDueDates, daysUntil,
+  scheduleParams, summarizePlan, statusLine, planMessage, planDueMessage, money,
+} = require("./rules");
+const { eventStatusLabel, etDateString } = require("../cashPay/rules");
+
+const enabled = (env = process.env) => env.PAYMENT_PLANS === "1";
+
+/**
+ * The monday webhook's secret, looked for in the header, `?key=` and the path —
+ * all three, for the reason recorded in cashPay/index.js (monday sends its own
+ * Authorization header, which would shadow the first). Unset disables the
+ * route: it creates Stripe invoices and texts patients.
+ */
+function webhookSecretOk(req, res, env = process.env) {
+  const expected = env.PAYMENT_PLAN_WEBHOOK_SECRET;
+  if (!expected) {
+    res.status(503).json({ error: "Payment plans are not configured on this server." });
+    return false;
+  }
+  const candidates = [
+    String(req.headers?.authorization || "").replace(/^Bearer\s+/i, ""),
+    String(req.query?.key || ""),
+    String(req.params?.secret || ""),
+  ];
+  if (!candidates.some((got) => got.length === expected.length && got === expected)) {
+    res.status(401).json({ error: "Unauthorized" });
+    return false;
+  }
+  return true;
+}
+
+/** The stored plan for a claim row, or null. Exported for the patient API. */
+async function getPlanForItem(redis, itemId) {
+  const raw = await redis.get(REDIS_KEYS.plan(itemId));
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+/**
+ * Create the plan for one row. Returns { ok, reason?, url? }. Every refusal is
+ * written to Plan Status, because the rep's only other signal is a text that
+ * never goes out.
+ */
+async function createPlan(itemId, deps) {
+  const { redis, monday, stripeApi, enqueueSMS, env = process.env, now = new Date() } = deps;
+  const cols = planColumns(env);
+
+  const writeStatus = async (text) => {
+    try { await monday.writeText(itemId, cols.status, text); }
+    catch (err) { console.error(`[plan] Could not write Plan Status for ${itemId}:`, err.message); }
+  };
+
+  const patient = await monday.getPatientPaymentData(itemId);
+  const paymentsText = await monday.readColumnText(itemId, cols.payments);
+  const existingPlan = await getPlanForItem(redis, itemId);
+  const refusal = planRefusal({ patient, paymentsText, existingPlan });
+  if (refusal) {
+    await writeStatus(`Payment plan not created: ${refusal}`);
+    return { ok: false, reason: refusal };
+  }
+
+  const n = paymentsFromText(paymentsText);
+  const totalCents = balanceCents(patient.totalPatientOwes);
+  const amounts = splitCents(totalCents, n);
+  const later = laterDueDates(n, now);
+  const lastDue = later[later.length - 1];
+  const metadata = { itemId: String(itemId), service: PLAN_SERVICE };
+
+  const customer = await stripeApi.post("/customers", {
+    name: patient.name,
+    phone: patient.phone || undefined,
+    metadata,
+  });
+  const invoice = await stripeApi.post("/invoices", {
+    customer: customer.id,
+    collection_method: "send_invoice",
+    days_until_due: daysUntil(lastDue, now),
+    auto_advance: false,
+    description: patient.dos ? `Remaining balance, date of service ${patient.dos}` : "Remaining balance",
+    payment_settings: { payment_method_types: ["card"] },
+    metadata,
+  });
+  await stripeApi.post("/invoiceitems", {
+    customer: customer.id,
+    invoice: invoice.id,
+    amount: totalCents,
+    currency: "usd",
+    description: patient.dos ? `Patient balance after insurance, DOS ${patient.dos}` : "Patient balance after insurance",
+  });
+  const plan = await stripeApi.post("/payment_plans", {
+    collects_on: [{ type: "invoice_details", invoice_details: { invoice: invoice.id } }],
+    schedule: scheduleParams(amounts, later),
+  });
+  /* Recorded BEFORE anything else can fail, so a second delivery of the same
+     monday event finds it and never makes a second plan. */
+  const record = {
+    itemId: String(itemId), planId: plan.id, invoiceId: invoice.id, customerId: customer.id,
+    totalCents, amounts, createdAt: now.toISOString(), url: "",
+  };
+  await redis.set(REDIS_KEYS.plan(itemId), JSON.stringify(record));
+  await redis.set(REDIS_KEYS.planByStripeId(plan.id), String(itemId));
+  /* The guide says a plan's metadata can be updated; it is a second way back to
+     the row if Redis is ever lost. Never fatal. */
+  try { await stripeApi.post(`/payment_plans/${plan.id}`, { metadata }); }
+  catch (err) { console.warn(`[plan] Plan metadata not set on ${plan.id}: ${err.message}`); }
+
+  const finalized = await stripeApi.post(`/invoices/${invoice.id}/finalize`, {});
+  record.url = finalized.hosted_invoice_url || "";
+  await redis.set(REDIS_KEYS.plan(itemId), JSON.stringify(record));
+
+  const summary = summarizePlan(plan.installments ? plan : {
+    installments: amounts.map((a, i) => ({ amount_due: a, amount_paid: 0, amount_forgiven: 0, status: "open", due_date: i === 0 ? Math.floor(now.getTime() / 1000) : later[i - 1] })),
+  });
+  await writeStatus(statusLine(summary, record.url));
+
+  const smsLive = env.SMS_LIVE === "true";
+  if (!record.url) {
+    console.warn(`[plan] Item ${itemId}: no hosted invoice URL came back — no text sent`);
+  } else if (!patient.phone) {
+    console.warn(`[plan] Item ${itemId}: no phone — no text sent`);
+  } else if (!smsLive && !String(patient.name).includes("[TEST]")) {
+    console.log(`[plan] Item ${itemId}: SMS_LIVE is off — text not sent`);
+  } else {
+    await enqueueSMS({
+      itemId: String(itemId), phone: patient.phone, patientName: patient.name,
+      message: planMessage(patient.name, record.url, amounts), textType: "plan",
+    });
+  }
+  console.log(`[plan] Item ${itemId}: plan ${plan.id} on invoice ${invoice.id}, ${n} payments, ${money(totalCents)}`);
+  return { ok: true, url: record.url, planId: plan.id };
+}
+
+/** Record what Stripe says about a plan on the claim row. */
+async function recordPlanEvent(event, deps) {
+  const { redis, monday, enqueueSMS, env = process.env, now = new Date() } = deps;
+  const plan = event?.data?.object;
+  if (!plan?.id) return { handled: false, reason: "no plan on the event" };
+
+  const itemId = (await redis.get(REDIS_KEYS.planByStripeId(plan.id)))
+    || (plan.metadata?.service === PLAN_SERVICE ? plan.metadata?.itemId : null);
+  if (!itemId) return { handled: false, reason: "not one of our plans" };
+
+  const record = await getPlanForItem(redis, itemId);
+  const summary = summarizePlan(plan);
+  const cols = planColumns(env);
+
+  if (event.type === "payment_plan.installment_paid" || event.type === "payment_plan.updated") {
+    await monday.writeText(itemId, cols.status, statusLine(summary, record?.url));
+    if (summary.paidCents > 0) {
+      await monday.writeNumber(itemId, monday.COLUMNS.PATIENT_PAID_AMOUNT, (summary.paidCents / 100).toFixed(2));
+    }
+    if (event.type === "payment_plan.installment_paid") {
+      await monday.writeDate(itemId, monday.COLUMNS.PATIENT_PAID_DATE, etDateString(now));
+    }
+    if (summary.complete) {
+      /* The same two writes a pay-in-full payment ends with. */
+      await monday.writeText(itemId, monday.COLUMNS.STRIPE_CHARGE_ID, record?.invoiceId || plan.id);
+      await monday.writeStatusLabel(itemId, monday.COLUMNS.SECONDARY_STATUS, "Review");
+    }
+    return { handled: true, itemId, summary };
+  }
+
+  if (event.type === "payment_plan.installment_due") {
+    await monday.writeText(itemId, cols.status, statusLine(summary, record?.url));
+    if (!summary.next || !record?.url) return { handled: true, itemId, texted: false };
+    const patient = await monday.getPatientPaymentData(itemId);
+    const smsLive = env.SMS_LIVE === "true";
+    if (!patient?.phone || (!smsLive && !String(patient.name).includes("[TEST]"))) {
+      return { handled: true, itemId, texted: false };
+    }
+    await enqueueSMS({
+      itemId: String(itemId), phone: patient.phone, patientName: patient.name,
+      message: planDueMessage(patient.name, record.url, summary.next.amountCents), textType: "plan-due",
+    });
+    return { handled: true, itemId, texted: true };
+  }
+
+  return { handled: false, reason: `ignored ${event.type}` };
+}
+
+/**
+ * POST /webhook/stripe/payment-plan — mounted ABOVE express.json(), like the
+ * existing Stripe webhook, because the signature is over the raw body.
+ *
+ * ⚠️ Its OWN endpoint and signing secret (STRIPE_PLAN_WEBHOOK_SECRET), created
+ * in Stripe on the preview API version with the payment_plan.* events, so the
+ * existing endpoint and its version are never touched. Unset = 503; a
+ * signature that fails = 400; no unsigned fallback.
+ */
+function registerStripeWebhook(app, { express, stripeWebhooks, deps }) {
+  app.post("/webhook/stripe/payment-plan", express.raw({ type: "application/json" }), async (req, res) => {
+    const secret = process.env.STRIPE_PLAN_WEBHOOK_SECRET;
+    if (!secret) return res.status(503).json({ error: "Payment plan webhook is not configured." });
+    let event;
+    try {
+      event = stripeWebhooks.constructEvent(req.body, req.headers["stripe-signature"], secret);
+    } catch (err) {
+      console.error("[plan/stripe] Signature check failed:", err.message);
+      return res.status(400).json({ error: "Webhook signature verification failed" });
+    }
+    if (!enabled()) return res.json({ received: true, skipped: "PAYMENT_PLANS is off" });
+
+    const seenKey = REDIS_KEYS.event(event.id);
+    if (await deps.redis.get(seenKey)) return res.json({ received: true, duplicate: true });
+    try {
+      const result = await recordPlanEvent(event, deps);
+      await deps.redis.set(seenKey, "1", "EX", 86400 * 30);
+      console.log(`[plan/stripe] ${event.type} ${event.id}: ${result.handled ? `item ${result.itemId}` : result.reason}`);
+      return res.json({ received: true });
+    } catch (err) {
+      /* 500 so Stripe retries: a payment we took and failed to record is the
+         worst state this service has. */
+      console.error(`[plan/stripe] ${event.type} ${event.id} failed:`, err.message);
+      return res.status(500).json({ error: "Failed to record payment plan event" });
+    }
+  });
+}
+
+/** POST /webhook/monday/payment-plan (and /:secret). */
+function registerMondayWebhook(app, { deps }) {
+  const handler = async (req, res) => {
+    if (req.body?.challenge) return res.json({ challenge: req.body.challenge });
+    if (!webhookSecretOk(req, res)) return;
+    if (!enabled()) return res.json({ ok: true, skipped: true, reason: "PAYMENT_PLANS is off" });
+
+    const event = req.body?.event;
+    if (!event) return res.status(400).json({ error: "No event in payload" });
+    const itemId = String(event.pulseId ?? "");
+    if (!/^\d+$/.test(itemId)) return res.status(400).json({ error: "Missing pulseId" });
+    const boardId = String(event.boardId ?? "");
+    if (boardId && boardId !== deps.monday.SECONDARY_BOARD_ID) {
+      return res.json({ ok: true, skipped: true, reason: "wrong board" });
+    }
+    /* ⚠️ The label guard: only a change TO "Payment plan" makes a plan, so a
+       rebuilt automation that fires on "Sent" or "Follow-up" can never put a
+       patient on a plan nobody chose. */
+    const label = eventStatusLabel(event, SEND_INVOICE_COLUMN);
+    if (label !== PLAN_TRIGGER_LABEL) {
+      return res.json({ ok: true, skipped: true, reason: `label "${label}" is not the plan trigger` });
+    }
+    const cols = planColumns();
+    if (!cols.payments || !cols.status) {
+      return res.json({ ok: true, skipped: true, reason: "PLAN_PAYMENTS_COLUMN / PLAN_STATUS_COLUMN not set" });
+    }
+
+    /* One plan at a time per row: a second delivery while the first is still
+       talking to Stripe must not make a second invoice. */
+    const lockKey = REDIS_KEYS.lock(itemId);
+    const got = await deps.redis.set(lockKey, "1", "EX", 120, "NX");
+    if (got !== "OK") return res.json({ ok: true, skipped: true, reason: "already in progress" });
+    try {
+      const result = await createPlan(itemId, deps);
+      return res.json({ ok: true, itemId, ...result });
+    } catch (err) {
+      console.error(`[plan] Item ${itemId}: create failed:`, err.message);
+      /* A failure after the plan was recorded leaves a draft in Stripe: say
+         which invoice, so it is finished or voided there rather than made twice. */
+      const partial = await getPlanForItem(deps.redis, itemId).catch(() => null);
+      const text = partial
+        ? `Payment plan started in Stripe but not finished (invoice ${partial.invoiceId}): ${err.message}`
+        : `Payment plan not created: ${err.message}`;
+      try { await deps.monday.writeText(itemId, cols.status, text); }
+      catch { /* the log line above is the record */ }
+      return res.json({ ok: false, itemId, error: "create failed" });
+    } finally {
+      await deps.redis.del(lockKey);
+    }
+  };
+  app.post("/webhook/monday/payment-plan", handler);
+  app.post("/webhook/monday/payment-plan/:secret", handler);
+}
+
+module.exports = {
+  enabled,
+  webhookSecretOk,
+  getPlanForItem,
+  createPlan,
+  recordPlanEvent,
+  registerStripeWebhook,
+  registerMondayWebhook,
+};

@@ -12,6 +12,9 @@ const { COMPANY, COLUMNS, SECONDARY_BOARD_ID, SEND_INVOICE_GROUP_ID } = require(
 const { sendSMS, buildPaymentMessage, buildFollowUpMessage } = require("./ringcentral");
 const { enqueueSMS } = require("./smsQueue");
 const cashPay = require("./cashPay");
+const paymentPlan = require("./paymentPlan");
+const planMonday = require("./paymentPlan/monday");
+const { createStripeApi } = require("./paymentPlan/stripeApi");
 const { createRedisWatch, withTimeout } = require("./redisWatch");
 const { notify, ntfyConfigured } = require("./ntfy");
 
@@ -162,6 +165,12 @@ app.post("/webhook/stripe", express.raw({ type: "application/json" }), async (re
   res.json({ received: true });
 });
 
+// ─── Payment plans (./paymentPlan): Stripe's installment events. OFF unless
+// PAYMENT_PLANS=1. Its own raw-body route and signing secret, so it sits up
+// here with the other Stripe webhook, above express.json(). ───
+const planDeps = { redis, monday: planMonday, stripeApi: createStripeApi(), enqueueSMS };
+paymentPlan.registerStripeWebhook(app, { express, stripeWebhooks: stripe.webhooks, deps: planDeps });
+
 app.use(express.json());
 app.use(cookieParser());
 app.set("trust proxy", 1);
@@ -214,6 +223,8 @@ const cashPayLimiter = rateLimit({
   store: redisStore("cash-pay"),
 });
 cashPay.register(app, { stripe, limiter: cashPayLimiter });
+// The monday side of payment plans: Send Invoice → "Payment plan" creates one.
+paymentPlan.registerMondayWebhook(app, { deps: planDeps });
 
 // ═══════════════════════════════════════════════════════
 // AUTH ROUTES
@@ -527,6 +538,12 @@ app.get("/api/me", apiLimiter, requireAuth, async (req, res) => {
     if (!data) {
       return res.status(404).json({ error: "Patient not found" });
     }
+    /* A claim on a payment plan is paid only when the plan is: Patient Paid
+       Amount holds the running total, so `paidAmount > 0` would read a first
+       installment as the whole balance. The charge id is written only when the
+       last installment lands. */
+    const plan = await paymentPlan.getPlanForItem(redis, req.itemId).catch(() => null);
+    if (plan) data.isPaid = !!data.stripeChargeId;
     // Strip internal fields
     const { itemId, ...safeData } = data;
     res.json(safeData);
@@ -542,6 +559,16 @@ app.post("/api/create-checkout-session", apiLimiter, requireAuth, async (req, re
     const data = await getPatientPaymentData(req.itemId);
     if (!data) {
       return res.status(404).json({ error: "Patient not found" });
+    }
+
+    /* ⚠️ A claim on a payment plan is NEVER paid in full from here: the Pay
+       button sends the patient to the plan's own Stripe page, so the old
+       pay-in-full link can't charge the whole balance on top of the plan. */
+    const plan = await paymentPlan.getPlanForItem(redis, req.itemId).catch(() => null);
+    if (plan) {
+      if (data.stripeChargeId) return res.status(400).json({ error: "This balance has already been paid." });
+      if (!plan.url) return res.status(409).json({ error: "Your payment plan is being set up. Please use the link we texted you." });
+      return res.json({ checkoutUrl: plan.url, paymentPlan: true });
     }
 
     if (data.isPaid) {

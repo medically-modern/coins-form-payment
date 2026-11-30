@@ -358,3 +358,67 @@ those webhooks**, so every row moved into Send Invoice meanwhile kept an empty P
 - Every other route still sits behind the Redis limiter, so with Redis down they fail too. That is
   not a bug to "fix" by failing the limiter open: the routes themselves need Redis (tokens, sessions,
   the SMS queue), and an unthrottled Stripe-minting route is worse.
+
+---
+
+## 10. Payment plans — a secondary-claims balance paid in installments (2026-11-30)
+
+Josh: a patient who can't pay their balance at once goes on a **Stripe invoice payment plan** (the
+"Request in multiple installments" option in Stripe's invoice editor) instead of the pay-in-full
+link, and the payments are tracked on the **Secondary Claims** row the same way. Code:
+`backend/src/paymentPlan/` (`config.js`, `rules.js` pure and tested, `stripeApi.js`, `monday.js`,
+`index.js`), tests `test/paymentPlan.test.js`. **OFF unless `PAYMENT_PLANS=1`.**
+
+**How it runs.** A rep enters **Plan Payments** (2–50) on the row and sets **Send Invoice → "Payment
+plan"**. A monday webhook calls `POST /webhook/monday/payment-plan/<secret>`; the service makes a
+Stripe customer, a `send_invoice` invoice for the row's whole balance (`totalPatientOwes`, card
+only), one invoice item, and a payment plan of equal fixed amounts (remainder cents on the first
+payments), **the first due today and the rest monthly** on the same Eastern day (clamped to the
+month's end); finalizes the invoice; records the plan in Redis; writes **Plan Status**; and texts the
+patient the invoice's Stripe page through `smsQueue` (same `SMS_LIVE` / `[TEST]` guard). Stripe then
+calls `POST /webhook/stripe/payment-plan`: `payment_plan.installment_paid` / `.updated` write
+**Patient Paid Amount** (the running total), **Patient Paid Date** (Eastern) and Plan Status; the
+last installment also writes **Stripe Charge ID** (the invoice id) and **Secondary Status → Review**,
+the two writes a pay-in-full payment ends with. `payment_plan.installment_due` texts a reminder with
+the amount and the link.
+
+**Read from Stripe's docs (`docs.stripe.com/invoicing/payment-plans`, 2026-11-30), not memory:**
+public preview, the Payment Plan API, every call sent with `Stripe-Version: 2026-08-26.preview`;
+`send_invoice` only; **Stripe never auto-charges an installment** — the patient pays each on the
+invoice's hosted page; Stripe's own reminders are EMAIL only (hence our text on each due date);
+each installment carries `due_date`, `amount_due`, `amount_paid`, `amount_forgiven`, `status`
+(`open` / `past_due` / `paid`). ⚠️ The API reference page for the PaymentPlan object was not
+readable (404 to an unauthenticated fetch), so `summarizePlan` reads only those documented fields.
+
+⚠️ **`stripeApi.js` is plain HTTPS, not the `stripe` npm client** — stripe-node ^14 predates the
+Payment Plan API, and the preview header must ride every call in the flow. The pay-in-full and cash
+pay flows stay on the SDK, untouched.
+
+⚠️ **Its own Stripe webhook endpoint and secret** (`STRIPE_PLAN_WEBHOOK_SECRET`), created in Stripe
+on the preview API version with the `payment_plan.*` events, so the existing endpoint and its version
+are never touched. Unset = 503; no unsigned fallback (the old endpoint has one; this one does not).
+
+⚠️ **The old pay-in-full link can't charge on top of a plan.** With a plan on the row,
+`/api/create-checkout-session` returns the plan's Stripe page as `checkoutUrl` (the page already
+redirects to it), and `/api/me` reports paid only once the charge id is written, because Patient Paid
+Amount now holds a running total.
+
+⚠️ **One plan per row, ever**, by the Redis record (and a 2-minute lock against a double delivery).
+A refusal is written to Plan Status ("Payment plan not created: …"); to retry, fix it and set Send
+Invoice away from and back to "Payment plan" (a status write onto its own value fires nothing). A
+failure after the plan was recorded says which Stripe invoice to finish or void.
+
+⚠️ **A plan made by hand in Stripe's dashboard is ignored** unless its metadata carries
+`itemId=<row id>` and `service=pay-secondary-plan`.
+
+**To switch it on** (structural board changes are off-hours, Josh's rule):
+1. Board: add label **"Payment plan"** to Send Invoice `color_mm3x6qe6`; add a numbers column **Plan
+   Payments** and a text column **Plan Status**; read their ids back.
+2. Railway (this service): `PLAN_PAYMENTS_COLUMN`, `PLAN_STATUS_COLUMN`, `PAYMENT_PLAN_WEBHOOK_SECRET`
+   (new random value), `STRIPE_PLAN_WEBHOOK_SECRET` (from step 3), then `PAYMENT_PLANS=1`.
+3. Stripe: a webhook endpoint `https://coins-form-payment-production.up.railway.app/webhook/stripe/payment-plan`,
+   API version `2026-08-26.preview`, events `payment_plan.installment_paid`, `payment_plan.updated`,
+   `payment_plan.installment_due`.
+4. Monday: an API-created webhook on board 18413019028, `change_specific_column_value` on
+   `color_mm3x6qe6` = the new label's index, to `/webhook/monday/payment-plan/<PAYMENT_PLAN_WEBHOOK_SECRET>`.
+5. Try it on a `[TEST]` row first.

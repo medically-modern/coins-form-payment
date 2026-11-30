@@ -322,4 +322,10 @@ module.exports = {
   writeLongText,
   writeDate,
   writeEmail,
+  // For the payment-plan flow (./paymentPlan), which writes the same board.
+  mondayQuery,
+  writeText,
+  writeNumber,
+  writeStatusLabel,
+  validateNumericId,
 };
