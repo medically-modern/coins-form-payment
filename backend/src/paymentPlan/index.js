@@ -20,7 +20,7 @@ const {
 } = require("./config");
 const {
   paymentsFromText, balanceCents, planRefusal, splitCents, laterDueDates, daysUntil,
-  scheduleParams, summarizePlan, statusLine, planMessage, planDueMessage, money,
+  scheduleParams, summarizePlan, statusLine, planMessage, planDueMessage, money, cleanEmail,
 } = require("./rules");
 const { eventStatusLabel, etDateString } = require("../cashPay/rules");
 
@@ -73,8 +73,9 @@ async function createPlan(itemId, deps) {
 
   const patient = await monday.getPatientPaymentData(itemId);
   const paymentsText = await monday.readColumnText(itemId, cols.payments);
+  const email = await monday.readColumnText(itemId, monday.COLUMNS.PATIENT_STRIPE_EMAIL);
   const existingPlan = await getPlanForItem(redis, itemId);
-  const refusal = planRefusal({ patient, paymentsText, existingPlan });
+  const refusal = planRefusal({ patient, paymentsText, existingPlan, email });
   if (refusal) {
     await writeStatus(`Payment plan not created: ${refusal}`);
     return { ok: false, reason: refusal };
@@ -89,6 +90,7 @@ async function createPlan(itemId, deps) {
 
   const customer = await stripeApi.post("/customers", {
     name: patient.name,
+    email: cleanEmail(email),
     phone: patient.phone || undefined,
     metadata,
   });

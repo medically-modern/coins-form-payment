@@ -23,14 +23,14 @@ function fakeRedis() {
     async del(k) { m.delete(k); },
   };
 }
-function fakeMonday({ patient, payments = "3" } = {}) {
+function fakeMonday({ patient, payments = "3", email = "jane@example.com" } = {}) {
   const writes = [];
   return {
     writes,
     SECONDARY_BOARD_ID: "18413019028",
-    COLUMNS: { PATIENT_PAID_AMOUNT: "paid_amt", PATIENT_PAID_DATE: "paid_date", STRIPE_CHARGE_ID: "charge", SECONDARY_STATUS: "sec_status" },
+    COLUMNS: { PATIENT_PAID_AMOUNT: "paid_amt", PATIENT_PAID_DATE: "paid_date", STRIPE_CHARGE_ID: "charge", SECONDARY_STATUS: "sec_status", PATIENT_STRIPE_EMAIL: "email_col" },
     async getPatientPaymentData() { return patient; },
-    async readColumnText() { return payments; },
+    async readColumnText(id, col) { return col === "email_col" ? email : payments; },
     async writeText(id, col, v) { writes.push(["text", col, v]); },
     async writeNumber(id, col, v) { writes.push(["number", col, v]); },
     async writeDate(id, col, v) { writes.push(["date", col, v]); },
@@ -131,13 +131,27 @@ test("a plan's installments read as paid so far, what is next and whether it is 
 });
 
 test("refusals: no plan twice, none on a paid or empty balance, none without a count", () => {
-  const ok = { patient: PATIENT, paymentsText: "3", existingPlan: null };
+  const ok = { patient: PATIENT, paymentsText: "3", existingPlan: null, email: "jane@example.com" };
   assert.equal(rules.planRefusal(ok), "");
   assert.match(rules.planRefusal({ ...ok, existingPlan: { planId: "pp" } }), /already has a payment plan/);
   assert.match(rules.planRefusal({ ...ok, patient: { ...PATIENT, isPaid: true } }), /already paid/);
   assert.match(rules.planRefusal({ ...ok, patient: { ...PATIENT, totalPatientOwes: 0 } }), /no balance/);
   assert.match(rules.planRefusal({ ...ok, paymentsText: "" }), /number of payments/);
   assert.match(rules.planRefusal({ ...ok, patient: null }), /could not be read/);
+});
+
+test("no patient email, no plan — and never a company inbox in its place (Josh)", async () => {
+  const base = { patient: PATIENT, paymentsText: "3", existingPlan: null };
+  for (const bad of ["", "   ", "not-an-email", null, undefined]) {
+    assert.match(rules.planRefusal({ ...base, email: bad }), /Patient Stripe Email/);
+  }
+  const stripeApi = fakeStripe();
+  const monday = fakeMonday({ patient: PATIENT, email: "" });
+  const r = await plan.createPlan("123", { redis: fakeRedis(), monday, stripeApi, enqueueSMS: async () => {}, env: ENV, now: NOW });
+  assert.equal(r.ok, false);
+  assert.equal(stripeApi.calls.length, 0, "refused before anything is made in Stripe");
+  const src = require("node:fs").readFileSync(require("node:path").join(__dirname, "../src/paymentPlan/index.js"), "utf8");
+  assert.ok(!/records@|@medicallymodern\.com/.test(src), "no company address as a fallback");
 });
 
 // ─── create ───
@@ -149,6 +163,7 @@ test("creating a plan: one customer, invoice, item and plan, finalized, recorded
   const r = await plan.createPlan("123", { redis, monday, stripeApi, enqueueSMS: async (j) => texts.push(j), env: ENV, now: NOW });
   assert.equal(r.ok, true);
   assert.deepEqual(stripeApi.calls.map((c) => c[0]), ["/customers", "/invoices", "/invoiceitems", "/payment_plans", "/payment_plans/pp_1", "/invoices/in_1/finalize"]);
+  assert.equal(stripeApi.calls[0][1].email, "jane@example.com", "the patient's own email is on the Stripe customer");
   const inv = stripeApi.calls[1][1];
   assert.equal(inv.collection_method, "send_invoice");
   assert.deepEqual(inv.payment_settings, { payment_method_types: ["card"] });

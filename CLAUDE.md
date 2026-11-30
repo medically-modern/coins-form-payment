@@ -408,6 +408,12 @@ A refusal is written to Plan Status ("Payment plan not created: …"); to retry,
 Invoice away from and back to "Payment plan" (a status write onto its own value fires nothing). A
 failure after the plan was recorded says which Stripe invoice to finish or void.
 
+⚠️ **No patient email, no plan** (Josh, 2026-11-30). Stripe refuses a `send_invoice` invoice whose
+customer has no email (first live test: "The customer needs a valid email when
+`collection_method=send_invoice`"), and its installment reminders go to that address. The email is
+**Patient Stripe Email** `email_mm425p3n`; with none the plan is refused before anything is made in
+Stripe. Never a company inbox in its place: the reminders and receipts belong to the patient.
+
 ⚠️ **A plan made by hand in Stripe's dashboard is ignored** unless its metadata carries
 `itemId=<row id>` and `service=pay-secondary-plan`.
 

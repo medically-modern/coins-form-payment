@@ -25,7 +25,13 @@ function balanceCents(dollars) {
  * Why a plan can't be made for this row, or "" when it can.
  * `patient` is `transformToPaymentData`'s shape; `existingPlan` the stored record.
  */
-function planRefusal({ patient, paymentsText, existingPlan }) {
+/** A usable email address, or "" — Stripe refuses a send_invoice plan without one. */
+function cleanEmail(raw) {
+  const t = String(raw ?? "").trim();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t) ? t : "";
+}
+
+function planRefusal({ patient, paymentsText, existingPlan, email }) {
   if (!patient) return "The claim row could not be read.";
   if (existingPlan) return "This claim already has a payment plan.";
   if (patient.isPaid) return "This balance is already paid.";
@@ -33,6 +39,10 @@ function planRefusal({ patient, paymentsText, existingPlan }) {
   if (paymentsFromText(paymentsText) === null) {
     return `Enter the number of payments (${LIMITS.MIN_PAYMENTS}–${LIMITS.MAX_PAYMENTS}) in Plan Payments first.`;
   }
+  /* Josh, 2026-11-30: the patient's own email or no plan — never a company
+     inbox. Stripe requires one on a send_invoice invoice and sends the
+     installment reminders to it. */
+  if (!cleanEmail(email)) return "Add the patient's email in Patient Stripe Email first.";
   return "";
 }
 
@@ -212,6 +222,7 @@ function planDueMessage(patientName, url, amountCents) {
 }
 
 module.exports = {
+  cleanEmail,
   paymentsFromText,
   balanceCents,
   planRefusal,
