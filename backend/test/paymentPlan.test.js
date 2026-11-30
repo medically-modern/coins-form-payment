@@ -349,3 +349,36 @@ test("the setup route makes the Stripe endpoint on the preview version and keeps
     process.env = saved;
   }
 });
+
+test("the void route voids the plan's invoice, forgets the plan, and leaves it when Stripe refuses", async () => {
+  const saved = { ...process.env };
+  try {
+    Object.assign(process.env, ENV, { PAYMENT_PLAN_WEBHOOK_SECRET: "s3cret" });
+    const redis = await withPlan();
+    await redis.set(config.REDIS_KEYS.plan("123"), JSON.stringify({ invoiceId: "in_1", planId: "pp_1", url: "u" }));
+    const posted = [];
+    let refuse = true;
+    const stripeApi = { async post(path) { posted.push(path); if (refuse) throw new Error("Stripe POST: refused"); return { id: "in_1", status: "void" }; } };
+    const monday = fakeMonday({ patient: PATIENT });
+    const app = fakeApp();
+    plan.registerVoidRoute(app, { deps: { redis, stripeApi, monday } });
+    const h = app.routes["/admin/payment-plan/void"];
+    const send = (auth, body) => new Promise((resolve) => {
+      const res = { code: 200, status(c) { this.code = c; return this; }, json(j) { resolve({ code: this.code, body: j }); } };
+      h({ headers: { authorization: auth }, body }, res);
+    });
+    assert.equal((await send("Bearer nope", { itemId: "123" })).code, 401);
+    assert.equal((await send("Bearer s3cret", { itemId: "999" })).code, 404);
+    assert.equal((await send("Bearer s3cret", { itemId: "123" })).code, 502);
+    assert.ok(redis.m.has(config.REDIS_KEYS.plan("123")), "a refused void forgets nothing");
+    refuse = false;
+    const ok = await send("Bearer s3cret", { itemId: "123" });
+    assert.equal(ok.body.status, "void");
+    assert.deepEqual(posted, ["/invoices/in_1/void", "/invoices/in_1/void"]);
+    assert.ok(!redis.m.has(config.REDIS_KEYS.plan("123")));
+    assert.ok(!redis.m.has(config.REDIS_KEYS.planByStripeId("pp_1")));
+    assert.match(monday.writes.find((w) => w[1] === "text_ps")[2], /VOIDED/);
+  } finally {
+    process.env = saved;
+  }
+});

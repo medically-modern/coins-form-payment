@@ -418,6 +418,12 @@ customer has no email (first live test: "The customer needs a valid email when
 **Patient Stripe Email** `email_mm425p3n`; with none the plan is refused before anything is made in
 Stripe. Never a company inbox in its place: the reminders and receipts belong to the patient.
 
+**Cancelling a plan:** `POST /admin/payment-plan/void` `{ itemId }` with `Authorization: Bearer
+<PAYMENT_PLAN_WEBHOOK_SECRET>` voids the row's plan invoice with this service's key (no more
+installments, reminders or texts), forgets the plan so a new one can be made, and writes "Payment
+plan VOIDED" to Plan Status. Money already paid stays paid; a refund is done in Stripe. A void Stripe
+refuses is returned as-is and nothing is forgotten.
+
 ⚠️ **A plan made by hand in Stripe's dashboard is ignored** unless its metadata carries
 `itemId=<row id>` and `service=pay-secondary-plan`.
 

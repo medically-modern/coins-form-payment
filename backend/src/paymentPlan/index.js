@@ -347,7 +347,45 @@ function registerSetupRoute(app, { deps }) {
   });
 }
 
+/**
+ * POST /admin/payment-plan/void  { itemId }  — cancel a row's plan.
+ *
+ * Voids the plan's Stripe invoice with this service's own key, so its
+ * remaining installments are never due (no more reminder emails or texts),
+ * then forgets the plan so a new one can be made. Guarded by
+ * PAYMENT_PLAN_WEBHOOK_SECRET, like the setup route. Money already paid stays
+ * paid; a refund is a separate, deliberate act in Stripe. A void Stripe
+ * refuses is returned as-is and nothing is forgotten.
+ */
+function registerVoidRoute(app, { deps }) {
+  app.post("/admin/payment-plan/void", async (req, res) => {
+    const expected = process.env.PAYMENT_PLAN_WEBHOOK_SECRET;
+    if (!expected) return res.status(503).json({ error: "Payment plans are not configured on this server." });
+    const got = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+    if (got.length !== expected.length || got !== expected) return res.status(401).json({ error: "Unauthorized" });
+    const itemId = String(req.body?.itemId ?? "");
+    if (!/^\d+$/.test(itemId)) return res.status(400).json({ error: "itemId is required" });
+    const record = await getPlanForItem(deps.redis, itemId);
+    if (!record?.invoiceId) return res.status(404).json({ error: "No payment plan recorded for this row." });
+    let voided;
+    try {
+      voided = await deps.stripeApi.post(`/invoices/${record.invoiceId}/void`, {});
+    } catch (err) {
+      console.error(`[plan/void] Item ${itemId}: void refused:`, err.message);
+      return res.status(502).json({ error: err.message, invoiceId: record.invoiceId });
+    }
+    await deps.redis.del(REDIS_KEYS.plan(itemId));
+    if (record.planId) await deps.redis.del(REDIS_KEYS.planByStripeId(record.planId));
+    const cols = planColumns();
+    try { await deps.monday.writeText(itemId, cols.status, `Payment plan VOIDED (invoice ${record.invoiceId}); nothing more is due.`); }
+    catch (err) { console.warn(`[plan/void] Plan Status not written for ${itemId}: ${err.message}`); }
+    console.log(`[plan/void] Item ${itemId}: invoice ${record.invoiceId} voided (status ${voided?.status})`);
+    return res.json({ ok: true, itemId, invoiceId: record.invoiceId, status: voided?.status });
+  });
+}
+
 module.exports = {
+  registerVoidRoute,
   registerSetupRoute,
   enabled,
   webhookSecretOk,
