@@ -225,6 +225,7 @@ const cashPayLimiter = rateLimit({
 cashPay.register(app, { stripe, limiter: cashPayLimiter });
 // The monday side of payment plans: Send Invoice → "Payment plan" creates one.
 paymentPlan.registerMondayWebhook(app, { deps: planDeps });
+paymentPlan.registerSetupRoute(app, { deps: planDeps });
 
 // ═══════════════════════════════════════════════════════
 // AUTH ROUTES

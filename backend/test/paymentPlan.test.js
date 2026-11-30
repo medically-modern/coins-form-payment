@@ -291,3 +291,33 @@ test("the monday route: secret required, OFF unless PAYMENT_PLANS=1, and only 'P
     process.env = saved;
   }
 });
+
+test("the setup route makes the Stripe endpoint on the preview version and keeps its secret server-side", async () => {
+  const saved = { ...process.env };
+  try {
+    process.env.PAYMENT_PLAN_WEBHOOK_SECRET = "s3cret";
+    const app = fakeApp();
+    const redis = fakeRedis();
+    const posted = [];
+    const stripeApi = {
+      async get() { return { data: [] }; },
+      async post(path, params) { posted.push([path, params]); return { id: "we_1", secret: "whsec_x", enabled_events: params.enabled_events, api_version: params.api_version }; },
+    };
+    plan.registerSetupRoute(app, { deps: { redis, stripeApi } });
+    const h = app.routes["/admin/payment-plan/stripe-webhook"];
+    const req = (auth) => new Promise((resolve) => {
+      const res = { code: 200, status(c) { this.code = c; return this; }, json(j) { resolve({ code: this.code, body: j }); } };
+      h({ headers: { authorization: auth }, get: () => "coins.example" }, res);
+    });
+    assert.equal((await req("Bearer wrong")).code, 401);
+    const r = await req("Bearer s3cret");
+    assert.equal(r.body.created, true);
+    assert.equal(posted[0][1].api_version, config.STRIPE_PREVIEW_VERSION);
+    assert.deepEqual(posted[0][1].enabled_events, config.PLAN_EVENTS);
+    assert.equal(posted[0][1].url, "https://coins.example/webhook/stripe/payment-plan");
+    assert.equal(redis.m.get(config.REDIS_KEYS.stripeWebhookSecret), "whsec_x");
+    assert.ok(!JSON.stringify(r.body).includes("whsec_x"), "the secret never leaves the server");
+  } finally {
+    process.env = saved;
+  }
+});

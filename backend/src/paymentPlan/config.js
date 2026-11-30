@@ -50,7 +50,17 @@ const REDIS_KEYS = {
   planByStripeId: (planId) => `pay-secondary:plan-id:${planId}`,
   lock: (itemId) => `pay-secondary:plan-lock:${itemId}`,
   event: (eventId) => `pay-secondary:plan-event:${eventId}`,
+  /* The Stripe endpoint's signing secret when the setup route made it (see
+     index.js setupStripeWebhook); STRIPE_PLAN_WEBHOOK_SECRET wins if set. */
+  stripeWebhookSecret: "pay-secondary:plan-stripe-whsec",
 };
+
+/** The events the plan endpoint listens for (Stripe's guide, 2026-11-30). */
+const PLAN_EVENTS = [
+  "payment_plan.installment_paid",
+  "payment_plan.updated",
+  "payment_plan.installment_due",
+];
 
 module.exports = {
   STRIPE_PREVIEW_VERSION,
@@ -61,4 +71,5 @@ module.exports = {
   LIMITS,
   PLAN_SERVICE,
   REDIS_KEYS,
+  PLAN_EVENTS,
 };

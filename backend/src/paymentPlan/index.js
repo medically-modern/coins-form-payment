@@ -16,6 +16,7 @@
 
 const {
   SEND_INVOICE_COLUMN, PLAN_TRIGGER_LABEL, planColumns, PLAN_SERVICE, REDIS_KEYS,
+  PLAN_EVENTS, STRIPE_PREVIEW_VERSION,
 } = require("./config");
 const {
   paymentsFromText, balanceCents, planRefusal, splitCents, laterDueDates, daysUntil,
@@ -209,7 +210,8 @@ async function recordPlanEvent(event, deps) {
  */
 function registerStripeWebhook(app, { express, stripeWebhooks, deps }) {
   app.post("/webhook/stripe/payment-plan", express.raw({ type: "application/json" }), async (req, res) => {
-    const secret = process.env.STRIPE_PLAN_WEBHOOK_SECRET;
+    const secret = process.env.STRIPE_PLAN_WEBHOOK_SECRET
+      || (await deps.redis.get(REDIS_KEYS.stripeWebhookSecret).catch(() => null));
     if (!secret) return res.status(503).json({ error: "Payment plan webhook is not configured." });
     let event;
     try {
@@ -290,7 +292,51 @@ function registerMondayWebhook(app, { deps }) {
   app.post("/webhook/monday/payment-plan/:secret", handler);
 }
 
+/**
+ * POST /admin/payment-plan/stripe-webhook — one-time setup.
+ *
+ * Creates the plan endpoint in Stripe with this service's own key, on the
+ * preview API version (Stripe's versioning guide: a version other than the
+ * latest is set through the API, not the Dashboard), and keeps the signing
+ * secret Stripe returns in Redis, so it never passes through a person or a
+ * chat. Guarded by PAYMENT_PLAN_WEBHOOK_SECRET. Idempotent: an endpoint at the
+ * same URL whose secret is already stored is left alone.
+ */
+function registerSetupRoute(app, { deps }) {
+  app.post("/admin/payment-plan/stripe-webhook", async (req, res) => {
+    const expected = process.env.PAYMENT_PLAN_WEBHOOK_SECRET;
+    if (!expected) return res.status(503).json({ error: "Payment plans are not configured on this server." });
+    const got = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+    if (got.length !== expected.length || got !== expected) return res.status(401).json({ error: "Unauthorized" });
+    const url = `https://${req.get("host")}/webhook/stripe/payment-plan`;
+    try {
+      const list = await deps.stripeApi.get("/webhook_endpoints", { limit: 100 });
+      const existing = (list?.data || []).find((e) => e.url === url);
+      const stored = await deps.redis.get(REDIS_KEYS.stripeWebhookSecret);
+      if (existing && (stored || process.env.STRIPE_PLAN_WEBHOOK_SECRET)) {
+        return res.json({ ok: true, existing: true, id: existing.id, url, events: existing.enabled_events, api_version: existing.api_version });
+      }
+      if (existing) {
+        return res.status(409).json({ error: `An endpoint for ${url} exists (${existing.id}) but its secret isn't stored here. Delete it in Stripe and run this again.` });
+      }
+      const ep = await deps.stripeApi.post("/webhook_endpoints", {
+        url,
+        api_version: STRIPE_PREVIEW_VERSION,
+        enabled_events: PLAN_EVENTS,
+        description: "coins-form-payment: secondary-claims payment plans",
+      });
+      if (!ep?.secret) return res.status(502).json({ error: "Stripe created the endpoint but returned no signing secret.", id: ep?.id });
+      await deps.redis.set(REDIS_KEYS.stripeWebhookSecret, ep.secret);
+      return res.json({ ok: true, created: true, id: ep.id, url, events: ep.enabled_events, api_version: ep.api_version });
+    } catch (err) {
+      console.error("[plan/setup] Could not create the Stripe endpoint:", err.message);
+      return res.status(502).json({ error: err.message });
+    }
+  });
+}
+
 module.exports = {
+  registerSetupRoute,
   enabled,
   webhookSecretOk,
   getPlanForItem,

@@ -416,9 +416,11 @@ failure after the plan was recorded says which Stripe invoice to finish or void.
    Payments** and a text column **Plan Status**; read their ids back.
 2. Railway (this service): `PLAN_PAYMENTS_COLUMN`, `PLAN_STATUS_COLUMN`, `PAYMENT_PLAN_WEBHOOK_SECRET`
    (new random value), `STRIPE_PLAN_WEBHOOK_SECRET` (from step 3), then `PAYMENT_PLANS=1`.
-3. Stripe: a webhook endpoint `https://coins-form-payment-production.up.railway.app/webhook/stripe/payment-plan`,
-   API version `2026-08-26.preview`, events `payment_plan.installment_paid`, `payment_plan.updated`,
-   `payment_plan.installment_due`.
+3. Stripe: `POST /admin/payment-plan/stripe-webhook` with `Authorization: Bearer <PAYMENT_PLAN_WEBHOOK_SECRET>`.
+   It creates the endpoint `…/webhook/stripe/payment-plan` with this service's own key on API version
+   `2026-08-26.preview` (a non-latest version can only be set through the API) for
+   `payment_plan.installment_paid`, `.updated`, `.installment_due`, and keeps Stripe's signing secret
+   in Redis (`pay-secondary:plan-stripe-whsec`); `STRIPE_PLAN_WEBHOOK_SECRET`, if set, wins. Idempotent.
 4. Monday: an API-created webhook on board 18413019028, `change_specific_column_value` on
    `color_mm3x6qe6` = the new label's index, to `/webhook/monday/payment-plan/<PAYMENT_PLAN_WEBHOOK_SECRET>`.
 5. Try it on a `[TEST]` row first.
