@@ -421,6 +421,27 @@ Stripe. Never a company inbox in its place: the reminders and receipts belong to
 ⚠️ **A plan made by hand in Stripe's dashboard is ignored** unless its metadata carries
 `itemId=<row id>` and `service=pay-secondary-plan`.
 
+**LIVE since 2026-11-30, and what has and has NOT been proved live.** Switched on 2026-11-30
+(`PAYMENT_PLANS=1`, columns Plan Payments `numeric_mm9k8v10` and Plan Status `text_mm9k1aq2`, the
+"Payment plan" label = index **2** on Send Invoice, monday webhook **675324947**, Stripe endpoint
+`we_1UhaiIJtflWA1xkm1qHC8Ss3` on `2026-08-26.preview`). Tested end to end on a `[TEST]` row with
+Josh's phone and a real $3.00 plan of 3 × $1.00:
+- ✅ Send Invoice → "Payment plan" made the Stripe customer, invoice and plan, finalized it, wrote
+  Plan Status, and texted the plan link (SMS Status Delivered).
+- ✅ The FIRST installment paid: `payment_plan.installment_paid` arrived within seconds and wrote
+  Patient Paid Amount 1, Patient Paid Date and "1 of 3 paid" to Plan Status.
+- ⚠️ **NOT yet proved live: the FINAL installment** — Stripe Charge ID ← the invoice id and
+  Secondary Status → Review (Josh closed the test there, 2026-11-30). Covered only by
+  `test/paymentPlan.test.js` against a fake. Watch the first real plan to finish, or pay a test plan
+  through to the end, before relying on it.
+- ⚠️ **NOT yet proved live: the due-date reminder text** (`payment_plan.installment_due`). Stripe
+  had not sent one by the time testing stopped; its shape is assumed to be the same PaymentPlan
+  object as the other two events.
+- Left behind by the test: the test row was archived, but its Stripe invoice still holds $2.00 open
+  over two installments (Dec 30, Jan 30). Void it in Stripe, or its due-date events will keep writing
+  to the archived row and texting Josh's phone. Two empty customers and one draft invoice from the
+  first two failed attempts are also in Stripe.
+
 **To switch it on** (structural board changes are off-hours, Josh's rule):
 1. Board: add label **"Payment plan"** to Send Invoice `color_mm3x6qe6`; add a numbers column **Plan
    Payments** and a text column **Plan Status**; read their ids back.
