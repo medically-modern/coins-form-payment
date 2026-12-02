@@ -7,7 +7,9 @@
 const { createFridayForward } = require("./fridayForward");
 const { createFridayShadow } = require("./fridayShadow");
 
-const fridayForward = createFridayForward({ env: process.env, log: console.log, service: "coins-form-payment" });
+// Its alerts go out in the one alert format (src/alerts.js, §5.134 step 2), runbook docs/alerts.md.
+const { fridayForwardAlert } = require("./alerts");
+const fridayForward = createFridayForward({ env: process.env, log: console.log, service: "coins-form-payment", alert: fridayForwardAlert() });
 
 /* The Friday read shadow's one instance (src/fridayShadow.js, the same file every service that reads Monday carries): after a
    READ through either Monday client (./monday.js, ./cashPay/monday.js) has Monday's answer, the read and that answer are handed

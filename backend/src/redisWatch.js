@@ -32,7 +32,7 @@ function withTimeout(promise, ms) {
 
 /**
  * ping:   () => Promise — resolves when Redis answers
- * notify: ({ title, body, priority, tags, level }) => Promise — never expected to throw, but guarded
+ * notify: ({ kind, title, impact, check, body, priority, tags, level }) => Promise — never expected to throw, but guarded
  * now:    () => ms
  */
 function createRedisWatch({ ping, notify, now = Date.now, ...opts }) {
@@ -66,7 +66,10 @@ function createRedisWatch({ ping, notify, now = Date.now, ...opts }) {
         state.alertedAt = t;
         const mins = Math.round((t - state.downSince) / 60_000);
         await send({
-          title: "coins-form-payment can't reach Redis",
+          kind: "redis-unreachable",
+          title: "can't reach Redis: pay links and patient links are down",
+          impact: "No pay link can be minted, /webhook/monday answers 500 (Monday won't resend), patients can't open their links, texts can't be queued.",
+          check: "/health (redis, redisDownSince), then the Redis service in Railway project handsome-simplicity",
           body:
             `Down since ${new Date(state.downSince).toISOString()} (${mins} min, ${state.failures} failed pings). ` +
             `Pay links can't be minted, /webhook/monday answers 500 and Monday won't resend those webhooks, ` +
@@ -91,7 +94,10 @@ function createRedisWatch({ ping, notify, now = Date.now, ...opts }) {
     state.alertedAt = null;
     if (wasDown && hadAlerted) {
       await send({
-        title: "coins-form-payment reached Redis again",
+        kind: "redis-recovered",
+        title: "reached Redis again",
+        impact: "Pay links and patient links work again; rows moved into Send Invoice while Redis was down still have no pay link.",
+        check: "Send Invoice rows on the Secondary Claims Board moved in during the outage",
         body:
           `Redis answered after ${Math.round(downFor / 60_000)} min. ` +
           `Any row moved into Send Invoice while it was down still has no pay link: move it out and back in.`,

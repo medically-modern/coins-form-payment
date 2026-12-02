@@ -8,6 +8,8 @@
 //
 // Never put a patient's name, phone or amount in an alert.
 
+const { sendAlert } = require("./alerts");
+
 const ntfyConfigured = () => Boolean(process.env.NTFY_URL && process.env.NTFY_TOPIC);
 
 // Every push carries exactly one severity tag so the Command Center alerts page
@@ -25,21 +27,18 @@ function levelFor(priority, level) {
 const tagsWithLevel = (tags, priority, level) =>
   [tags, `lvl-${levelFor(priority, level)}`].filter(Boolean).join(",");
 
-async function notify({ title, body = "", priority = "default", tags = "warning", level }) {
+/**
+ * One push, in the one alert format (§5.134 step 2, src/alerts.js → src/alertFormat.js): "<svc>: <what failed>",
+ * lvl- / svc- / kind- tags, priority from the level, Impact / Check / body / Ids lines and the runbook link
+ * (docs/alerts.md#<kind>). `title` is the "what failed", `body` the detail as before. Throws on a failed push,
+ * as it always has (callers catch and log it); returns false when NTFY_URL / NTFY_TOPIC are unset.
+ */
+async function notify({ title, body = "", priority = "default", tags = "warning", level, kind, impact, check, ids, click }) {
   if (!ntfyConfigured()) return false;
-  const url = `${process.env.NTFY_URL.replace(/\/+$/, "")}/${encodeURIComponent(process.env.NTFY_TOPIC)}`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      Title: String(title).replace(/[^\x20-\x7e]/g, "?").slice(0, 120),
-      Priority: String(priority),
-      Tags: tagsWithLevel(tags, priority, level),
-    },
-    body: String(body).slice(0, 2000),
-    signal: AbortSignal.timeout(8000),
+  return sendAlert({
+    kind, level: levelFor(priority, level), what: title, impact, check,
+    detail: String(body).slice(0, 2000), ids, click, tags: String(tags || "").split(","),
   });
-  if (!res.ok) throw new Error(`ntfy HTTP ${res.status}`);
-  return true;
 }
 
 module.exports = { notify, ntfyConfigured, levelFor, tagsWithLevel };

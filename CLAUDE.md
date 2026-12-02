@@ -347,6 +347,7 @@ those webhooks**, so every row moved into Send Invoice meanwhile kept an empty P
   ntfy alert after **3 failed pings in a row**, again **every hour** while down, and once when Redis
   answers again. It needs `NTFY_URL` + `NTFY_TOPIC` (env only; the boot log says when they're unset).
   Alerts carry times, counts and Redis's error text, never a patient. `backend/test/redisWatch.test.js`.
+- **Every alert goes through the format helper** (`backend/src/ntfy.js` → `alerts.js` → `alertFormat.js`) with a kind that has a `docs/alerts.md` entry (§5.134 step 2 in command-center-test); `backend/test/alertsFormat.test.js` checks both.
 - ⚠️ **`/health` is mounted ABOVE `app.use(globalLimiter)`**: the limiter keeps its counts in Redis, so
   behind it `/health` hung with Redis down. It answers 200 either way (`status: "degraded"`,
   `redis: "disconnected"`, `redisDownSince`), so a deploy health check never holds a release back over
