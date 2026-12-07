@@ -23,6 +23,11 @@ const {
   scheduleParams, summarizePlan, statusLine, planMessage, planDueMessage, money, cleanEmail,
 } = require("./rules");
 const { eventStatusLabel, etDateString } = require("../cashPay/rules");
+const { alertNow, onceEvery, retriedFailures, safeError } = require("../alertWatch");
+
+// Failures that used to reach only the log (../alertWatch.js).
+const alertOnce = onceEvery();
+const planEventFailures = retriedFailures();
 
 const enabled = (env = process.env) => env.PAYMENT_PLANS === "1";
 
@@ -68,7 +73,17 @@ async function createPlan(itemId, deps) {
 
   const writeStatus = async (text) => {
     try { await monday.writeText(itemId, cols.status, text); }
-    catch (err) { console.error(`[plan] Could not write Plan Status for ${itemId}:`, err.message); }
+    catch (err) {
+      console.error(`[plan] Could not write Plan Status for ${itemId}:`, err.message);
+      if (alertOnce(`plan-status:${itemId}`)) {
+        alertNow({
+          kind: "monday-write-failed", level: "error", what: "Plan Status not written to Monday",
+          impact: "The rep's only signal about this payment plan (made, refused, link) is missing from the row.",
+          check: "Railway logs for coins-form-payment ([plan]), then Monday's status and MONDAY_TOKEN",
+          detail: `Error: ${safeError(err)}`, ids: { item: itemId },
+        });
+      }
+    }
   };
 
   const patient = await monday.getPatientPaymentData(itemId);
@@ -230,6 +245,14 @@ function registerStripeWebhook(app, { express, stripeWebhooks, deps }) {
       event = stripeWebhooks.constructEvent(req.body, req.headers["stripe-signature"], secret);
     } catch (err) {
       console.error("[plan/stripe] Signature check failed:", err.message);
+      if (alertOnce("plan-signature")) {
+        alertNow({
+          kind: "stripe-signature-failed", level: "warn", what: "Stripe payment plan webhook refused: bad signature",
+          impact: "If the signing secret changed, no installment is recorded on Monday until it matches; if it is a stranger, nothing.",
+          check: "Stripe dashboard > Webhooks: failed deliveries to /webhook/stripe/payment-plan; STRIPE_PLAN_WEBHOOK_SECRET (Josh)",
+          detail: `Error: ${safeError(err)}`,
+        });
+      }
       return res.status(400).json({ error: "Webhook signature verification failed" });
     }
     if (!enabled()) return res.json({ received: true, skipped: "PAYMENT_PLANS is off" });
@@ -239,12 +262,32 @@ function registerStripeWebhook(app, { express, stripeWebhooks, deps }) {
     try {
       const result = await recordPlanEvent(event, deps);
       await deps.redis.set(seenKey, "1", "EX", 86400 * 30);
+      if (planEventFailures.succeeded(event.id)) {
+        alertNow({
+          kind: "payment-recorded-after-retry", level: "info", what: "payment plan event recorded after a retry",
+          impact: "None now: Monday shows the installment.", check: "Nothing",
+          ids: { event: event.id, item: result.itemId }, tags: ["white_check_mark"],
+        });
+      }
       console.log(`[plan/stripe] ${event.type} ${event.id}: ${result.handled ? `item ${result.itemId}` : result.reason}`);
       return res.json({ received: true });
     } catch (err) {
       /* 500 so Stripe retries: a payment we took and failed to record is the
          worst state this service has. */
       console.error(`[plan/stripe] ${event.type} ${event.id} failed:`, err.message);
+      // Stripe retries (500): a warn on the first failure, an error if it keeps failing.
+      const level = planEventFailures.failed(event.id);
+      if (level) {
+        const obj = (event.data && event.data.object) || {};
+        alertNow({
+          kind: "plan-payment-not-recorded", level,
+          what: level === "error" ? `payment plan ${event.type} still not recorded` : `payment plan ${event.type} not recorded (Stripe will retry)`,
+          impact: "An installment the patient paid (or a due-date text) is not on the Secondary Claims row yet.",
+          check: "Railway logs for coins-form-payment ([plan/stripe]), then the event's delivery attempts in Stripe",
+          detail: `Failed ${planEventFailures.fails(event.id)} time(s). Error: ${safeError(err)}`,
+          ids: { event: event.id, item: obj.metadata && obj.metadata.itemId }, tags: ["moneybag"],
+        });
+      }
       return res.status(500).json({ error: "Failed to record payment plan event" });
     }
   });
@@ -290,6 +333,15 @@ function registerMondayWebhook(app, { deps }) {
       /* A failure after the plan was recorded leaves a draft in Stripe: say
          which invoice, so it is finished or voided there rather than made twice. */
       const partial = await getPlanForItem(deps.redis, itemId).catch(() => null);
+      if (alertOnce(`plan:${itemId}`)) alertNow({
+        kind: "payment-plan-not-created", level: partial ? "error" : "warn",
+        what: partial ? "payment plan started in Stripe but not finished" : "payment plan not created",
+        impact: partial
+          ? "A plan invoice exists in Stripe that the patient may not have been sent; finish or void it there, never make a second."
+          : "No plan was made; Plan Status on the row says why. Nothing is retried.",
+        check: "Plan Status on the row and Railway logs for coins-form-payment ([plan])",
+        detail: `Error: ${safeError(err)}`, ids: { item: itemId, invoice: partial && partial.invoiceId },
+      });
       const text = partial
         ? `Payment plan started in Stripe but not finished (invoice ${partial.invoiceId}): ${err.message}`
         : `Payment plan not created: ${err.message}`;

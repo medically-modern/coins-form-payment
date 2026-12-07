@@ -62,3 +62,129 @@ patient in Stripe, or change a Railway variable.
 - **Do:** `GET /health` → `friday`.
 - **Escalate when:** it repeats.
 - **Claude Code:** "Read the last friday-forward-problem alert from coins-form-payment, find the raise() call in fridayForward.js that sent it, and add a kind for it in alerts.js with a docs/alerts.md entry."
+
+---
+
+The kinds below were added on 2026-12-07 (§5.134 step 4, "fill the silences"): each failure used to reach only
+the Railway log. They are built in `backend/src/alertWatch.js` and its callers, deduped (once per item or once an
+hour), and carry Monday item ids and Stripe ids only.
+
+## payment-not-recorded
+- **What it means:** a coinsurance payment (`checkout.session.completed`) was charged by Stripe but writing it to the Secondary Claims row (or marking the token / charge in Redis) failed. We answer 500, so Stripe retries for up to three days. Warn on the first failure, error once if it is still failing after 3 tries or an hour; `payment-recorded-after-retry` closes it.
+- **Impact:** the patient paid but the row does not say so (Patient Paid Amount / Date, Stripe Charge ID, status Review): they may be chased for a balance they paid.
+- **Is it us?** The error says: a Monday error = Monday or `MONDAY_TOKEN`; a Redis error = see `redis-unreachable`.
+- **Do:** fix the cause; Stripe's next retry records it. If Stripe has given up, resend the event from the Stripe dashboard (Josh), never write the payment by hand without him.
+- **Escalate when:** at the error-level alert, or any time Stripe has stopped retrying.
+- **Claude Code:** "Read the last payment-not-recorded alerts for coins-form-payment (ntfy skill), find the error in its Railway logs, and tell me whether Stripe's retries have recorded the payment on the item (read-only)."
+
+## cash-payment-not-recorded
+- **What it means:** the same as `payment-not-recorded`, for a cash pay payment on the New Order Board (`cashPay.handleStripeSession`). Stripe retries; warn first, error if it keeps failing.
+- **Impact:** the patient paid but Order Status is not Paid Cash, so the ordering gate holds an order already paid for.
+- **Is it us?** The error says (Monday read or write, or our token).
+- **Do:** fix the cause; Stripe's next retry records it. If Stripe has given up, resend the event from the Stripe dashboard (Josh).
+- **Escalate when:** at the error-level alert: an order is held.
+- **Claude Code:** "Read the last cash-payment-not-recorded alerts for coins-form-payment, find the error in its Railway logs and check (read-only) the order's payment columns on the New Order Board."
+
+## payment-recorded-after-retry
+- **What it means:** a payment (coinsurance, cash pay or a payment plan event) that had alerted as not recorded was recorded on a later Stripe retry. Info.
+- **Impact:** none now.
+- **Is it us?** n/a.
+- **Do:** nothing.
+- **Escalate when:** never on its own.
+- **Claude Code:** "How long was that coins-form-payment payment unrecorded, and what failed meanwhile?"
+
+## plan-payment-not-recorded
+- **What it means:** a Stripe payment plan event (`payment_plan.installment_paid`, `.updated`, `.installment_due`) failed to be recorded; we answer 500 and Stripe retries. Warn first, error if it keeps failing.
+- **Impact:** an installment the patient paid is not on the Secondary Claims row (Patient Paid Amount, Plan Status), or a due-date reminder text was not sent.
+- **Is it us?** The error says (Monday, Redis, or the SMS queue).
+- **Do:** fix the cause; Stripe's retry records it. If Stripe has given up, resend the event from its dashboard (Josh).
+- **Escalate when:** at the error-level alert.
+- **Claude Code:** "Read the last plan-payment-not-recorded alerts for coins-form-payment, find the error in Railway's logs and tell me which installment is missing from the row (read-only)."
+
+## stripe-signature-failed
+- **What it means:** a request to `/webhook/stripe` or `/webhook/stripe/payment-plan` failed Stripe signature verification and was refused 400. Once an hour.
+- **Impact:** if the signing secret was rotated in Stripe, every real payment webhook is refused and nothing is recorded on Monday; if a stranger sent it, nothing.
+- **Is it us?** Check Stripe's dashboard: real deliveries failing = the secret no longer matches (`STRIPE_WEBHOOK_SECRET` / `STRIPE_PLAN_WEBHOOK_SECRET`). No failing deliveries there = someone else's request.
+- **Do:** tell Josh if Stripe shows failing deliveries; only he changes Railway variables. Stripe retries, so once fixed the payments record.
+- **Escalate when:** Stripe's dashboard shows failed deliveries.
+- **Claude Code:** "coins-form-payment refused a Stripe webhook signature: check its Railway logs for how many and when, and whether payments since then reached Monday (read-only)."
+
+## pay-link-not-made
+- **What it means:** `/webhook/monday` (a row moved into Send Invoice) threw while minting or writing the pay link. It answers 200, so Monday never resends it. Once per item an hour.
+- **Impact:** that row has no pay link, so no text can go out for it.
+- **Is it us?** The error says: Redis (see `redis-unreachable`), Monday, or a bug.
+- **Do:** fix the cause, then have a person move the row out of Send Invoice and back in (safe: an existing token is reused).
+- **Escalate when:** several rows in an hour.
+- **Claude Code:** "Read the last pay-link-not-made alerts for coins-form-payment, find the error in Railway's logs and tell me which rows need re-firing."
+
+## payment-text-not-sent
+- **What it means:** a patient text did not go out: `/webhook/monday/send-text` threw before queueing it (answered 200, never resent), RingCentral refused it in the SMS queue (SMS Status set to Failed), or an unreadable job was dropped from the queue. Once per item an hour.
+- **Impact:** the patient did not get their pay link, follow-up or payment plan text. Nothing retries it.
+- **Is it us?** RingCentral 401/403 = its sign-in (`RC_*`); a Redis error = see `redis-unreachable`; otherwise the error says.
+- **Do:** fix the cause, then re-trigger the text from the row (Secondary Status back to Sent to Patient / Follow Up).
+- **Escalate when:** several in an hour (RingCentral down or signed out).
+- **Claude Code:** "Read the last payment-text-not-sent alerts for coins-form-payment, find the error in Railway's logs and tell me whether it is RingCentral, Redis or a bug."
+
+## checkout-failed
+- **What it means:** `/api/create-checkout-session` failed: a patient pressed Pay and got an error. Once an hour.
+- **Impact:** patients cannot pay; nothing is charged. They may not come back.
+- **Is it us?** The error says: Stripe, Monday (reading the balance) or Redis.
+- **Do:** fix the cause; check Stripe's status page.
+- **Escalate when:** it repeats the next hour.
+- **Claude Code:** "Read the last checkout-failed alert for coins-form-payment and find the error in its Railway logs."
+
+## patient-message-not-saved
+- **What it means:** `/api/send-message` could not write a patient's question to the row's Patient Message column. Once an hour.
+- **Impact:** the patient was told to try again; if they don't, nobody sees the question.
+- **Is it us?** Usually Monday or `MONDAY_TOKEN`; the error says.
+- **Do:** fix the cause; the patient's text is in no log (by design), so it cannot be recovered.
+- **Escalate when:** it repeats.
+- **Claude Code:** "Read the last patient-message-not-saved alert for coins-form-payment and find the Monday error in its Railway logs."
+
+## monday-write-failed
+- **What it means:** a status write nothing retries failed: the Secondary Claims row's SMS Status (once an hour), the order's Link failed / Text failed label (cash pay), or a row's Plan Status.
+- **Impact:** the board does not show what happened; a rep may wait on a link or text that failed.
+- **Is it us?** Monday or `MONDAY_TOKEN`; the error says.
+- **Do:** fix the cause and tell the rep for the item in the alert.
+- **Escalate when:** it repeats (every write is failing).
+- **Claude Code:** "Read the last monday-write-failed alerts for coins-form-payment and find the Monday errors in its Railway logs."
+
+## cash-pay-link-not-made
+- **What it means:** `/webhook/monday/cash-pay` failed to mint a Stripe Payment Link for a system reason (Stripe or Monday threw; refusals about the order are not alerted). The order shows Link failed.
+- **Impact:** no patient can pay that order until the rep presses Generate again.
+- **Is it us?** The error says (Stripe, Monday).
+- **Do:** fix the cause; the rep presses Generate again.
+- **Escalate when:** it repeats for the same order or several orders.
+- **Claude Code:** "Read the last cash-pay-link-not-made alert for coins-form-payment and find the error in its Railway logs."
+
+## cash-pay-text-not-sent
+- **What it means:** `/webhook/monday/cash-pay-text` failed to text the link (RingCentral threw, or the Sent stamp / clear failed after the text). The order shows Text failed.
+- **Impact:** the patient may not have the link; the rep can press Send again.
+- **Is it us?** RingCentral 401/403 = `RC_*`; otherwise the error says.
+- **Do:** fix the cause; the rep presses Send again.
+- **Escalate when:** it repeats.
+- **Claude Code:** "Read the last cash-pay-text-not-sent alert for coins-form-payment and find the error in its Railway logs."
+
+## payment-plan-not-created
+- **What it means:** making a Stripe payment plan for a row failed (Stripe or Monday threw). Warn when nothing was made; error when the plan was recorded but not finished (an invoice id is in the alert). Plan Status on the row says the same.
+- **Impact:** the patient has no plan; for the error, a plan invoice sits in Stripe unfinished.
+- **Is it us?** The error says.
+- **Do:** warn: fix and have the rep set Send Invoice away and back to Payment plan. Error: finish or void the invoice in Stripe (Josh) — never make a second plan.
+- **Escalate when:** the error level.
+- **Claude Code:** "Read the last payment-plan-not-created alert for coins-form-payment, find the error in its Railway logs and tell me (read-only) the state of the invoice in it."
+
+## process-crashed
+- **What it means:** an uncaught exception or unhandled promise rejection (for example a Redis call outside a try in an Express 4 route); the process exits 1 as Node always did and Railway restarts it.
+- **Impact:** in-flight work dropped: a webhook being handled (Stripe retries its own; Monday does not), the SMS send loop.
+- **Is it us?** Yes: a bug, or Redis down (see `redis-unreachable`).
+- **Do:** read the stack in Railway's logs; check `GET /health` after the restart.
+- **Escalate when:** it repeats (a crash loop).
+- **Claude Code:** "Read the last process-crashed alert for coins-form-payment, find the stack in Railway's logs and propose a fix."
+
+## started-without-settings
+- **What it means:** at startup a required variable was unset (names in the alert): `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `MONDAY_TOKEN`, `JWT_SECRET`, `REDIS_URL`, `RC_CLIENT_ID`, `RC_CLIENT_SECRET`, `RC_JWT`.
+- **Impact:** payments, pay links, patient sessions or texts fail until it is set.
+- **Is it us?** Yes: a Railway variable is missing.
+- **Do:** tell Josh; only he changes Railway variables.
+- **Escalate when:** always.
+- **Claude Code:** "Check (names only, never values) which required variables coins-form-payment is missing."

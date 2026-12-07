@@ -6,6 +6,10 @@
 const { redis, logEvent } = require("./redis");
 const { sendSMS, getMessageStatus } = require("./ringcentral");
 const { COLUMNS } = require("./config");
+const { alertNow, onceEvery, safeError } = require("./alertWatch");
+
+// Failures that used to reach only the log (alertWatch.js): one alert per item, or per hour for Monday writes.
+const alertOnce = onceEvery();
 
 // Monday's API address. A setting so the January cutover can point it at Friday (/v2); unset, it is Monday.
 const MONDAY_API_URL = process.env.MONDAY_API_URL || "https://api.monday.com/v2";
@@ -59,13 +63,26 @@ async function writeSmsStatus(itemId, label) {
     const data = await res.json();
     if (data.errors) {
       console.error(`[sms-queue] Failed to write SMS status for ${itemId}:`, data.errors);
+      smsStatusWriteFailed(itemId, label, "Monday refused the write (errors[] in the answer)");
     } else if (data.data && typeof data.data === "object") {
       // the Friday forward (./friday.js): a write Monday accepted, as sent (onMutation never throws)
       require("./friday").fridayForward.onMutation({ query, variables, data: data.data });
     }
   } catch (err) {
     console.error(`[sms-queue] Error writing SMS status for ${itemId}:`, err.message);
+    smsStatusWriteFailed(itemId, label, safeError(err));
   }
+}
+
+// Nothing retries a status write: the row's SMS Status is left wrong. Once an hour.
+function smsStatusWriteFailed(itemId, label, why) {
+  if (!alertOnce("sms-status-write")) return;
+  alertNow({
+    kind: "monday-write-failed", level: "warn", what: "SMS Status not written to Monday",
+    impact: `The row's SMS Status does not show "${label}"; the text itself is unaffected. Others this hour are not alerted.`,
+    check: "Railway logs for coins-form-payment ([sms-queue]), then Monday's status and MONDAY_TOKEN",
+    detail: `Error: ${why}`, ids: { item: itemId },
+  });
 }
 
 // ─── Enqueue a text ───
@@ -102,6 +119,14 @@ async function processQueue() {
         job = JSON.parse(raw);
       } catch {
         console.error("[sms-queue] Invalid job in queue:", raw);
+        // Dropped for good. The job text holds the patient's phone and name: never in the alert.
+        if (alertOnce("invalid-job")) {
+          alertNow({
+            kind: "payment-text-not-sent", level: "error", what: "an unreadable text job was dropped from the SMS queue",
+            impact: "One patient text was not sent and will not be retried.",
+            check: "Railway logs for coins-form-payment ([sms-queue] Invalid job): which row it was, then re-trigger its text",
+          });
+        }
         continue;
       }
 
@@ -143,6 +168,15 @@ async function processQueue() {
         }
       } catch (err) {
         console.error(`[sms-queue] Failed to send SMS for item ${job.itemId}:`, err.message);
+        // Not retried: SMS Status says Failed on the row, and this says why.
+        if (alertOnce(`send:${job.itemId}`)) {
+          alertNow({
+            kind: "payment-text-not-sent", level: "error", what: `${job.textType || "payment"} text not sent`,
+            impact: "The patient did not get this text and nothing retries it; SMS Status is set to Failed.",
+            check: "Railway logs for coins-form-payment (the error); RingCentral sign-in (RC_*) if it is a 401/403",
+            detail: `Error: ${safeError(err)}`, ids: { item: job.itemId }, tags: ["warning"],
+          });
+        }
         await writeSmsStatus(job.itemId, "Failed");
 
         if (job.paymentToken) {

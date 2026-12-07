@@ -17,6 +17,36 @@ const planMonday = require("./paymentPlan/monday");
 const { createStripeApi } = require("./paymentPlan/stripeApi");
 const { createRedisWatch, withTimeout } = require("./redisWatch");
 const { notify, ntfyConfigured } = require("./ntfy");
+const { alertNow, onceEvery, retriedFailures, missingSettings, installCrashAlerts, safeError } = require("./alertWatch");
+
+// A crash pushes one alert with its error, then exits 1 as before (alertWatch.js).
+installCrashAlerts();
+const alertOncePerHour = onceEvery();
+const stripeRecordFailures = retriedFailures();
+
+/* A payment Stripe took that we failed to record. Stripe retries the webhook (we answer 500), so: a warn on the
+   first failure, an error if it is still failing (3 tries or an hour), an info once it records after all. */
+function paymentRecordFailed({ key, kind, flow, itemId, chargeId, error }) {
+  const level = stripeRecordFailures.failed(key);
+  if (!level) return;
+  alertNow({
+    kind, level,
+    what: level === "error" ? `${flow} payment still not recorded on Monday` : `${flow} payment not recorded on Monday (Stripe will retry)`,
+    impact: "The patient was charged but Monday does not show it paid" + (flow === "cash pay" ? " (the order stays held at the ordering gate)." : " (they may be chased for a balance they paid)."),
+    check: "Railway logs for coins-form-payment (the error), then the Stripe event's delivery attempts",
+    detail: `Failed ${stripeRecordFailures.fails(key)} time(s). Error: ${safeError(error)}`,
+    ids: { item: itemId, payment: chargeId }, tags: ["moneybag"],
+  });
+}
+function paymentRecordOk({ key, flow, itemId, chargeId }) {
+  if (!stripeRecordFailures.succeeded(key)) return;
+  alertNow({
+    kind: "payment-recorded-after-retry", level: "info",
+    what: `${flow} payment recorded after a retry`,
+    impact: "None now: Monday shows the payment.", check: "Nothing",
+    ids: { item: itemId, payment: chargeId }, tags: ["white_check_mark"],
+  });
+}
 
 const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
 
@@ -73,6 +103,15 @@ app.post("/webhook/stripe", express.raw({ type: "application/json" }), async (re
     }
   } catch (err) {
     console.error("[stripe] Webhook signature verification failed:", err.message);
+    // An attack, or a rotated signing secret (then every real payment is refused): once an hour.
+    if (alertOncePerHour("stripe-signature")) {
+      alertNow({
+        kind: "stripe-signature-failed", level: "warn", what: "Stripe webhook refused: bad signature",
+        impact: "If the signing secret was rotated, no payment is recorded on Monday until it matches; if it is a stranger, nothing.",
+        check: "Stripe dashboard > Webhooks: failed deliveries to /webhook/stripe; STRIPE_WEBHOOK_SECRET on Railway (Josh)",
+        detail: `Error: ${safeError(err)}`,
+      });
+    }
     return res.status(400).json({ error: "Webhook signature verification failed" });
   }
 
@@ -91,12 +130,16 @@ app.post("/webhook/stripe", express.raw({ type: "application/json" }), async (re
        failed to record is the worst state this service has, because the
        ordering gate then holds an order the patient has already paid for. */
     if (session.metadata?.service === "cash-pay") {
+      const failKey = `cash:${session.payment_intent || session.id}`;
+      const ids = { key: failKey, kind: "cash-payment-not-recorded", flow: "cash pay", itemId: session.metadata?.itemId, chargeId: session.payment_intent || session.id };
       try {
         await cashPay.handleStripeSession(session);
       } catch (err) {
         console.error("[cash-pay] Error recording payment:", err.message);
+        paymentRecordFailed({ ...ids, error: err });
         return res.status(500).json({ error: "Failed to record cash payment" });
       }
+      paymentRecordOk(ids);
       return res.json({ received: true, service: "cash-pay" });
     }
 
@@ -146,8 +189,10 @@ app.post("/webhook/stripe", express.raw({ type: "application/json" }), async (re
       }
 
       console.log(`[stripe] Payment recorded for item ${itemId}: $${amountPaid}`);
+      paymentRecordOk({ key: `pay:${chargeId || session.id}`, kind: "payment-not-recorded", flow: "coinsurance", itemId, chargeId: chargeId || session.id });
     } catch (err) {
       console.error("[stripe] Error recording payment:", err.message);
+      paymentRecordFailed({ key: `pay:${chargeId || session.id}`, kind: "payment-not-recorded", flow: "coinsurance", itemId, chargeId: chargeId || session.id, error: err });
       // Return 500 so Stripe retries
       return res.status(500).json({ error: "Failed to record payment" });
     }
@@ -415,6 +460,15 @@ app.post("/webhook/monday", async (req, res) => {
     });
   } catch (err) {
     console.error(`[monday-wh] Error processing item ${itemId}:`, err.message, err.stack);
+    // Answered 200, so Monday never resends it: this row has no pay link until someone re-fires it.
+    if (alertOncePerHour(`pay-link:${itemId}`)) {
+      alertNow({
+        kind: "pay-link-not-made", level: "error", what: "pay link not made for a Send Invoice row",
+        impact: "This row has no pay link and Monday will not resend the webhook; no text can go out for it.",
+        check: "Railway logs for coins-form-payment (the error) and GET /health (redis); then move the row out of Send Invoice and back in",
+        detail: `Error: ${safeError(err)}`, ids: { item: itemId }, tags: ["warning"],
+      });
+    }
     // Return 200 so Monday doesn't retry endlessly — log the error
     res.json({ ok: false, error: err.message });
   }
@@ -525,6 +579,15 @@ app.post("/webhook/monday/send-text", async (req, res) => {
     });
   } catch (err) {
     console.error(`[send-text] Error for item ${itemId}:`, err.message, err.stack);
+    // Answered 200, so Monday never resends it: the payment text was not queued.
+    if (alertOncePerHour(`send-text:${itemId}`)) {
+      alertNow({
+        kind: "payment-text-not-sent", level: "error", what: "payment text not queued",
+        impact: "The patient was not texted their pay link (or follow-up); Monday will not resend the webhook.",
+        check: "Railway logs for coins-form-payment (the error), GET /health (redis), then the row's SMS Status",
+        detail: `Error: ${safeError(err)}`, ids: { item: itemId }, tags: ["warning"],
+      });
+    }
     res.json({ ok: false, error: err.message });
   }
 });
@@ -628,6 +691,15 @@ app.post("/api/create-checkout-session", apiLimiter, requireAuth, async (req, re
     res.json({ checkoutUrl: session.url, sessionId: session.id });
   } catch (err) {
     console.error("[stripe] Error creating checkout session:", err.message);
+    // The patient is on the page and cannot pay: once an hour (a Stripe outage would fail every patient).
+    if (alertOncePerHour("checkout-failed")) {
+      alertNow({
+        kind: "checkout-failed", level: "error", what: "a patient could not start a payment",
+        impact: "Patients pressing Pay get an error; nothing is charged. They may not come back.",
+        check: "Railway logs for coins-form-payment (the error), then Stripe's status page",
+        detail: `Error: ${safeError(err)}`, ids: { item: req.itemId }, tags: ["warning"],
+      });
+    }
     res.status(500).json({ error: "Unable to initiate payment. Please try again." });
   }
 });
@@ -655,6 +727,14 @@ app.post("/api/send-message", apiLimiter, requireAuth, async (req, res) => {
     res.json({ success: true });
   } catch (err) {
     console.error("[api] Error saving patient message:", err.message);
+    if (alertOncePerHour("patient-message")) {
+      alertNow({
+        kind: "patient-message-not-saved", level: "warn", what: "a patient's question was not saved to Monday",
+        impact: "The patient was told to try again; if they don't, nobody sees their question.",
+        check: "Railway logs for coins-form-payment (the error), then Monday's status",
+        detail: `Error: ${safeError(err)}`, ids: { item: req.itemId },
+      });
+    }
     res.status(500).json({ error: "Unable to send message. Please try again." });
   }
 });
@@ -831,4 +911,15 @@ app.listen(PORT, () => {
     console.error("[redis-watch] NTFY_URL / NTFY_TOPIC are not set: a Redis outage will NOT push an alert");
   }
   redisWatch.start();
+  // Without these the service takes payments it cannot record, or cannot mint links / send texts at all.
+  const missing = missingSettings();
+  if (missing.length) {
+    console.error(`[startup] Missing required settings: ${missing.join(", ")}`);
+    alertNow({
+      kind: "started-without-settings", level: "error", what: "started without required settings",
+      impact: "Pay links, payments being recorded or texts fail until the variables are set.",
+      check: "The Railway variables of coins-form-payment (names in the alert; Josh changes them)",
+      detail: `Missing: ${missing.join(", ")}`,
+    });
+  }
 });

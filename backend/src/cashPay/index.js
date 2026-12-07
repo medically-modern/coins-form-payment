@@ -26,6 +26,19 @@ const {
    `buildCashPayMessage` sits beside coins' own two so the three texts a patient
    can get from us are written in one place and read alike. */
 const { sendSMS, buildCashPayMessage } = require("../ringcentral");
+const { alertNow, onceEvery, safeError } = require("../alertWatch");
+
+// Failures that used to reach only the log (../alertWatch.js): once per item an hour.
+const alertOnce = onceEvery();
+function boardWriteFailed(itemId, label, err) {
+  if (!alertOnce(`board:${itemId}`)) return;
+  alertNow({
+    kind: "monday-write-failed", level: "error", what: `"${label}" not written to the order`,
+    impact: "The rep's only signal is that label: without it the Cash Pay Action stays as pressed and nobody knows it failed.",
+    check: "Railway logs for coins-form-payment ([cash-pay]), then Monday's status and MONDAY_TOKEN",
+    detail: `Error: ${safeError(err)}`, ids: { item: itemId },
+  });
+}
 
 /**
  * Service auth.
@@ -249,7 +262,7 @@ function register(app, { stripe, limiter }) {
     const markFailed = async (why) => {
       console.warn(`[cash-pay/wh] Item ${itemId} refused: ${why}`);
       try { await setCashPayAction(itemId, CASH_PAY_ACTION_INDEX.FAILED); }
-      catch (err) { console.error("[cash-pay/wh] Could not write Link failed:", err.message); }
+      catch (err) { console.error("[cash-pay/wh] Could not write Link failed:", err.message); boardWriteFailed(itemId, "Link failed", err); }
       return res.json({ ok: true, skipped: true, reason: why });
     };
 
@@ -299,6 +312,15 @@ function register(app, { stripe, limiter }) {
       res.json({ ok: true, itemId: order.itemId, url: link.url, amount: (totalCents / 100).toFixed(2) });
     } catch (err) {
       console.error("[cash-pay/wh] Mint failed:", err.message);
+      // A system failure (Stripe or Monday), not a refusal: the board says Link failed, this says why.
+      if (alertOnce(`mint:${itemId}`)) {
+        alertNow({
+          kind: "cash-pay-link-not-made", level: "warn", what: "cash pay link not minted",
+          impact: "The order shows Link failed; the rep can press Generate again. No patient can pay this order until then.",
+          check: "Railway logs for coins-form-payment ([cash-pay/wh] Mint failed), then Stripe and Monday status",
+          detail: `Error: ${safeError(err)}`, ids: { item: itemId },
+        });
+      }
       return await markFailed("The payment service could not mint the link — try again.");
     }
   };
@@ -361,7 +383,7 @@ function register(app, { stripe, limiter }) {
     const markTextFailed = async (why) => {
       console.warn(`[cash-pay/text] Item ${itemId} refused: ${why}`);
       try { await setCashPayAction(itemId, CASH_PAY_ACTION_INDEX.TEXT_FAILED); }
-      catch (err) { console.error("[cash-pay/text] Could not write Text failed:", err.message); }
+      catch (err) { console.error("[cash-pay/text] Could not write Text failed:", err.message); boardWriteFailed(itemId, "Text failed", err); }
       return res.json({ ok: true, skipped: true, reason: why });
     };
 
@@ -385,6 +407,14 @@ function register(app, { stripe, limiter }) {
       return res.json({ ok: true, itemId: order.itemId, sent: true });
     } catch (err) {
       console.error("[cash-pay/text] Send failed:", err.message);
+      if (alertOnce(`text:${itemId}`)) {
+        alertNow({
+          kind: "cash-pay-text-not-sent", level: "warn", what: "cash pay link not texted",
+          impact: "The order shows Text failed (or the text went but its stamp did not); the rep can press Send again.",
+          check: "Railway logs for coins-form-payment ([cash-pay/text] Send failed); RingCentral sign-in (RC_*) if a 401/403",
+          detail: `Error: ${safeError(err)}`, ids: { item: itemId },
+        });
+      }
       return await markTextFailed("the text could not be sent — check the number and try again");
     }
   };
