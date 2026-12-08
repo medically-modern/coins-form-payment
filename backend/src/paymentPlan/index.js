@@ -204,6 +204,9 @@ async function recordPlanEvent(event, deps) {
       /* The same two writes a pay-in-full payment ends with. */
       await monday.writeText(itemId, monday.COLUMNS.STRIPE_CHARGE_ID, record?.invoiceId || plan.id);
       await monday.writeStatusLabel(itemId, monday.COLUMNS.SECONDARY_STATUS, "Review");
+      /* The thank-you text, once the whole balance is paid. It never rejects and
+         is once per row (a plan says complete on more than one event). */
+      if (deps.thankYou) await deps.thankYou({ itemId, amount: (summary.paidCents / 100).toFixed(2) });
     }
     return { handled: true, itemId, summary };
   }

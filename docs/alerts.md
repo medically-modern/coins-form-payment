@@ -165,6 +165,14 @@ hour), and carry Monday item ids and Stripe ids only.
 - **Escalate when:** it repeats.
 - **Claude Code:** "Read the last cash-pay-text-not-sent alert for coins-form-payment and find the error in its Railway logs."
 
+## thank-you-text-not-sent
+- **What it means:** the thank-you text after a payment (coinsurance paid in full, a plan's last payment, or a cash pay order) failed before it was queued or sent: a Monday read, Redis or RingCentral error. Once an hour.
+- **Impact:** that patient was not thanked. The payment itself is recorded; nothing about the money is affected. Nothing resends it (once per row, by design).
+- **Is it us?** RingCentral 401/403 = `RC_*`; a Redis error = see `redis-unreachable`; otherwise the error says.
+- **Do:** fix the cause. If the patient should still be thanked, text them by hand.
+- **Escalate when:** it repeats (RingCentral or Redis down).
+- **Claude Code:** "Read the last thank-you-text-not-sent alert for coins-form-payment and find the error in its Railway logs."
+
 ## payment-plan-not-created
 - **What it means:** making a Stripe payment plan for a row failed (Stripe or Monday threw). Warn when nothing was made; error when the plan was recorded but not finished (an invoice id is in the alert). Plan Status on the row says the same.
 - **Impact:** the patient has no plan; for the error, a plan invoice sits in Stripe unfinished.

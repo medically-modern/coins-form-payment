@@ -258,6 +258,8 @@ function transformToPaymentData(item) {
     paidAmount,
     paidDate: col(COLUMNS.PATIENT_PAID_DATE),
     stripeChargeId,
+    // The patient's own pay link (it carries their token): used by the thank-you text. Never sent to the browser (/api/me strips it).
+    payLinkUrl: col(COLUMNS.PAY_LINK_URL),
 
     // Status
     secondaryStatus: col(COLUMNS.SECONDARY_STATUS),

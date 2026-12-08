@@ -462,3 +462,28 @@ Josh's phone and a real $3.00 plan of 3 × $1.00:
 4. Monday: an API-created webhook on board 18413019028, `change_specific_column_value` on
    `color_mm3x6qe6` = the new label's index, to `/webhook/monday/payment-plan/<PAYMENT_PLAN_WEBHOOK_SECRET>`.
 5. Try it on a `[TEST]` row first.
+
+---
+
+## 11. The thank-you text after a payment (2026-12-08)
+
+Josh: every patient who pays gets a thank-you text. Three triggers, one wording
+(`buildThankYouMessage` in `backend/src/ringcentral.js`): *"Hi Jane, this is Medically Modern. Thank you!
+We received your payment of $42.10. You can download your receipt (for FSA/HSA) below."*, their pay link,
+then the usual questions line.
+
+- **Coinsurance paid in full** — `/webhook/stripe`, after the payment is recorded → `backend/src/thankYou.js`.
+- **A payment plan's LAST payment** — `recordPlanEvent` when `summary.complete` → the same function via
+  `planDeps.thankYou`. Earlier installments send nothing.
+- **Cash pay** — the `cash-pay` branch, after `handleStripeSession` → `backend/src/cashPay/thankYou.js`,
+  which uses `ringcentral.sendSMS`, never `smsQueue` (§3). No receipt page exists, so no link in that text.
+
+The receipt link is the patient's own pay link (it shows the receipt once paid): the Redis token, else
+the row's Pay Link URL (`payLinkUrl`, read with the row and stripped from `/api/me`).
+
+⚠️ **Never throws, never awaited.** The money is recorded before it runs; a failure is an ntfy alert
+(`thank-you-text-not-sent`), never a 500 that would make Stripe re-run a payment that landed.
+⚠️ **Once per row/order, by an atomic `SET NX`** (`pay-secondary:thankyou:<id>`, `cash-pay:thankyou:<id>`):
+Stripe retries and a plan reports complete on more than one event. A failed send is not retried.
+⚠️ **Same `SMS_LIVE` / `[TEST]` guard** as every other text. A thank-you through `smsQueue` updates SMS
+Status but **not** Pay Link Sent Date. Tests: `backend/test/thankYou.test.js`.

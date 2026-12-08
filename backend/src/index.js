@@ -11,6 +11,9 @@ const { redis, getPaymentToken, getTokenForItem, markTokenPaid, isChargeProcesse
 const { COMPANY, COLUMNS, SECONDARY_BOARD_ID, SEND_INVOICE_GROUP_ID } = require("./config");
 const { sendSMS, buildPaymentMessage, buildFollowUpMessage } = require("./ringcentral");
 const { enqueueSMS } = require("./smsQueue");
+const { sendThankYou } = require("./thankYou");
+const { sendCashPayThankYou } = require("./cashPay/thankYou");
+const { getOrder: getCashPayOrder } = require("./cashPay/monday");
 const cashPay = require("./cashPay");
 const paymentPlan = require("./paymentPlan");
 const planMonday = require("./paymentPlan/monday");
@@ -140,6 +143,7 @@ app.post("/webhook/stripe", express.raw({ type: "application/json" }), async (re
         return res.status(500).json({ error: "Failed to record cash payment" });
       }
       paymentRecordOk(ids);
+      sendCashPayThankYou(session, { redis, getOrder: getCashPayOrder }); // never rejects; not awaited
       return res.json({ received: true, service: "cash-pay" });
     }
 
@@ -189,6 +193,8 @@ app.post("/webhook/stripe", express.raw({ type: "application/json" }), async (re
       }
 
       console.log(`[stripe] Payment recorded for item ${itemId}: $${amountPaid}`);
+      // The thank-you text: after the payment is recorded, never rejects, not awaited (./thankYou.js).
+      sendThankYou({ itemId, amount: amountPaid, paymentToken }, { redis, getPatientPaymentData, getTokenForItem, enqueueSMS });
       paymentRecordOk({ key: `pay:${chargeId || session.id}`, kind: "payment-not-recorded", flow: "coinsurance", itemId, chargeId: chargeId || session.id });
     } catch (err) {
       console.error("[stripe] Error recording payment:", err.message);
@@ -213,7 +219,11 @@ app.post("/webhook/stripe", express.raw({ type: "application/json" }), async (re
 // ─── Payment plans (./paymentPlan): Stripe's installment events. OFF unless
 // PAYMENT_PLANS=1. Its own raw-body route and signing secret, so it sits up
 // here with the other Stripe webhook, above express.json(). ───
-const planDeps = { redis, monday: planMonday, stripeApi: createStripeApi(), enqueueSMS };
+const planDeps = {
+  redis, monday: planMonday, stripeApi: createStripeApi(), enqueueSMS,
+  // The thank-you text when the LAST payment of a plan lands (./thankYou.js).
+  thankYou: (args) => sendThankYou(args, { redis, getPatientPaymentData, getTokenForItem, enqueueSMS }),
+};
 paymentPlan.registerStripeWebhook(app, { express, stripeWebhooks: stripe.webhooks, deps: planDeps });
 
 app.use(express.json());
@@ -610,7 +620,7 @@ app.get("/api/me", apiLimiter, requireAuth, async (req, res) => {
     const plan = await paymentPlan.getPlanForItem(redis, req.itemId).catch(() => null);
     if (plan) data.isPaid = !!data.stripeChargeId;
     // Strip internal fields
-    const { itemId, ...safeData } = data;
+    const { itemId, payLinkUrl, ...safeData } = data;
     res.json(safeData);
   } catch (err) {
     console.error("[api] Error fetching patient data:", err.message);

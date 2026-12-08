@@ -148,6 +148,32 @@ function buildFollowUpMessage(patientName, paymentLink) {
   ].join("\n");
 }
 
+/**
+ * The thank-you text, sent once a payment lands (coinsurance in full, the last
+ * payment of a plan, or a cash pay order). Same shape as the other texts:
+ * greeting, "this is Medically Modern", the link alone on its own line, the
+ * questions line last.
+ *
+ * `receiptLink` is the patient's own pay link, which shows the FSA/HSA receipt
+ * once the balance is paid. Cash pay has no receipt page, so it passes none and
+ * the text drops that part. A blank amount degrades to "your payment" rather
+ * than texting "$NaN".
+ */
+function buildThankYouMessage(patientName, amount, receiptLink) {
+  const firstName = String(patientName || "").split(/[\s,]+/)[0] || "there";
+  const n = parseFloat(amount);
+  const paid = n > 0 ? `your payment of $${n.toFixed(2)}` : "your payment";
+  const thanks = `Hi ${firstName}, this is Medically Modern. Thank you! We received ${paid}.`;
+  if (!receiptLink) return [thanks, ``, `Feel free to text us with any questions!`].join("\n");
+  return [
+    `${thanks} You can download your receipt (for FSA/HSA) below.`,
+    ``,
+    `${receiptLink}`,
+    ``,
+    `Feel free to text us with any questions!`,
+  ].join("\n");
+}
+
 // ─── Check message delivery status ───
 
 async function getMessageStatus(messageId) {
@@ -180,5 +206,6 @@ module.exports = {
   buildPaymentMessage,
   buildFollowUpMessage,
   buildCashPayMessage,
+  buildThankYouMessage,
   getMessageStatus,
 };

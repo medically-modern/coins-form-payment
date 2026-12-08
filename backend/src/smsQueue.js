@@ -146,10 +146,13 @@ async function processQueue() {
           await redis.set(smsSentKey, new Date().toISOString(), "EX", 86400 * 90);
         }
 
-        // Write sent date to Monday
-        const today = new Date().toISOString().split("T")[0];
-        const monday = require("./monday");
-        await monday.writeDate(job.itemId, COLUMNS.PAY_LINK_SENT_DATE, today);
+        // Write sent date to Monday. Not for the thank-you text: that column
+        // says when the PAY LINK went out, and a thank-you is not a pay link.
+        if (job.textType !== "thankyou") {
+          const today = new Date().toISOString().split("T")[0];
+          const monday = require("./monday");
+          await monday.writeDate(job.itemId, COLUMNS.PAY_LINK_SENT_DATE, today);
+        }
 
         if (job.paymentToken) {
           await logEvent(job.paymentToken, "sms_sent", {
